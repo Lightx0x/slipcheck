@@ -1,0 +1,212 @@
+//! Read a transaction and work out what its signer gave and got.
+
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+pub const WSOL: &str = "So11111111111111111111111111111111111111112";
+
+#[derive(Deserialize)]
+pub struct Tx {
+    pub slot: u64,
+    #[serde(rename = "blockTime")]
+    pub block_time: i64,
+    transaction: Inner,
+    meta: Meta,
+}
+
+#[derive(Deserialize)]
+struct Inner {
+    signatures: Vec<String>,
+    message: Message,
+}
+
+#[derive(Deserialize)]
+struct Message {
+    #[serde(rename = "accountKeys")]
+    account_keys: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Meta {
+    err: Option<serde_json::Value>,
+    fee: u64,
+    pre_balances: Vec<u64>,
+    post_balances: Vec<u64>,
+    pre_token_balances: Vec<TokenBalance>,
+    post_token_balances: Vec<TokenBalance>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TokenBalance {
+    account_index: usize,
+    mint: String,
+    owner: Option<String>,
+    ui_token_amount: Amount,
+}
+
+#[derive(Deserialize)]
+struct Amount {
+    amount: String,
+    decimals: u8,
+}
+
+/// One asset leg: a raw amount in base units, plus its decimals.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Leg {
+    pub mint: String,
+    pub raw: u128,
+    pub decimals: u8,
+}
+
+impl Leg {
+    pub fn ui(&self) -> f64 {
+        self.raw as f64 / 10f64.powi(self.decimals as i32)
+    }
+}
+
+#[derive(Debug)]
+pub struct Swap {
+    pub signature: String,
+    pub signer: String,
+    pub slot: u64,
+    pub block_time: i64,
+    pub gave: Leg,
+    pub got: Leg,
+    pub fee_lamports: u64,
+    /// Refundable deposit for token accounts opened (+) or closed (-) by this transaction.
+    pub rent_lamports: i128,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum NotSwap {
+    Failed,
+    NothingMoved,
+    OneSided,
+    Complex(usize),
+}
+
+impl std::fmt::Display for NotSwap {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            NotSwap::Failed => write!(f, "the transaction failed, so nothing was swapped"),
+            NotSwap::NothingMoved => write!(f, "no tokens changed hands in this transaction"),
+            NotSwap::OneSided => write!(f, "only one asset changed, so this isn't a swap"),
+            NotSwap::Complex(n) => write!(f, "{n} assets changed; only simple one-for-one swaps are checked"),
+        }
+    }
+}
+
+impl Tx {
+    /// What the signer gave and got. SOL and wrapped SOL count as one asset;
+    /// the fee and refundable account rent are kept out of the swap.
+    pub fn swap(&self) -> Result<Swap, NotSwap> {
+        let m = &self.meta;
+        if m.err.is_some() {
+            return Err(NotSwap::Failed);
+        }
+        let signer = &self.transaction.message.account_keys[0];
+
+        // Token balances owned by the signer, keyed by account index.
+        let owned = |list: &[TokenBalance]| -> BTreeMap<usize, (String, u128, u8)> {
+            list.iter()
+                .filter(|b| b.owner.as_deref() == Some(signer.as_str()))
+                .map(|b| {
+                    let raw = b.ui_token_amount.amount.parse().unwrap_or(0);
+                    (b.account_index, (b.mint.clone(), raw, b.ui_token_amount.decimals))
+                })
+                .collect()
+        };
+        let (pre, post) = (owned(&m.pre_token_balances), owned(&m.post_token_balances));
+
+        // Net change per mint, plus rent paid (account opened) or refunded (closed).
+        let mut delta: BTreeMap<String, (i128, u8)> = BTreeMap::new();
+        let mut rent: i128 = 0;
+        for i in pre.keys().chain(post.keys()).collect::<std::collections::BTreeSet<_>>() {
+            let (mint, dec) = pre.get(i).or(post.get(i)).map(|(m, _, d)| (m.clone(), *d)).unwrap();
+            let before = pre.get(i).map_or(0, |b| b.1) as i128;
+            let after = post.get(i).map_or(0, |b| b.1) as i128;
+            delta.entry(mint.clone()).or_insert((0, dec)).0 += after - before;
+            let wrapped = |amt: i128| if mint == WSOL { amt } else { 0 };
+            match (pre.contains_key(i), post.contains_key(i)) {
+                (false, true) => rent += m.post_balances[*i] as i128 - wrapped(after),
+                (true, false) => rent -= m.pre_balances[*i] as i128 - wrapped(before),
+                _ => {}
+            }
+        }
+
+        // Native SOL: add back the fee and the rent, then merge into wrapped SOL.
+        let native = m.post_balances[0] as i128 - m.pre_balances[0] as i128 + m.fee as i128 + rent;
+        delta.entry(WSOL.to_string()).or_insert((0, 9)).0 += native;
+        delta.retain(|_, (d, _)| *d != 0);
+
+        let leg = |(mint, (d, dec)): (&String, &(i128, u8))| Leg { mint: mint.clone(), raw: d.unsigned_abs(), decimals: *dec };
+        let out: Vec<Leg> = delta.iter().filter(|(_, (d, _))| *d < 0).map(leg).collect();
+        let inc: Vec<Leg> = delta.iter().filter(|(_, (d, _))| *d > 0).map(leg).collect();
+        match (out.len(), inc.len()) {
+            (0, 0) => Err(NotSwap::NothingMoved),
+            (1, 1) => Ok(Swap {
+                signature: self.transaction.signatures[0].clone(),
+                signer: signer.clone(),
+                slot: self.slot,
+                block_time: self.block_time,
+                gave: out[0].clone(),
+                got: inc[0].clone(),
+                fee_lamports: m.fee,
+                rent_lamports: rent,
+            }),
+            (o, i) if o + i == 1 => Err(NotSwap::OneSided),
+            (o, i) => Err(NotSwap::Complex(o + i)),
+        }
+    }
+}
+
+/// Parse a getTransaction JSON-RPC response.
+pub fn parse(body: &str) -> Result<Tx, String> {
+    #[derive(Deserialize)]
+    struct Resp {
+        result: Option<Tx>,
+        error: Option<serde_json::Value>,
+    }
+    let r: Resp = serde_json::from_str(body).map_err(|e| format!("unreadable RPC response: {e}"))?;
+    if let Some(e) = r.error {
+        return Err(format!("RPC error: {e}"));
+    }
+    r.result.ok_or_else(|| "transaction not found (or not finalized yet)".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Tx {
+        parse(&std::fs::read_to_string(format!("tests/fixtures/{name}.json")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn noop_bot_is_not_a_swap() {
+        assert_eq!(fixture("noop_v1").swap().unwrap_err(), NotSwap::NothingMoved);
+    }
+
+    #[test]
+    fn arbitrage_loop_is_one_sided() {
+        assert_eq!(fixture("swap2").swap().unwrap_err(), NotSwap::OneSided);
+    }
+
+    #[test]
+    fn sol_to_usdc() {
+        let s = fixture("swap1").swap().unwrap();
+        assert_eq!(s.gave.mint, WSOL);
+        assert_eq!(s.got.mint, "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        assert_eq!(s.got.raw, 110_721);
+    }
+
+    #[test]
+    fn token_to_sol() {
+        let s = fixture("swap3").swap().unwrap();
+        assert_eq!(s.gave.mint, "F48FcVZSX7yj17mN8ig4GQKY6gM4QK3gzRgxTrTegam4");
+        assert_eq!(s.gave.raw, 129_572_983);
+        assert_eq!(s.got.mint, WSOL);
+    }
+}
