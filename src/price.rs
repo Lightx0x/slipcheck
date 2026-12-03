@@ -6,8 +6,13 @@ use serde_json::Value;
 const BASE: &str = "https://pro-api.coingecko.com/api/v3/onchain/networks/solana";
 /// Pools holding less than this are ignored: their "volume" is often wash trading.
 const MIN_LIQUIDITY_USD: f64 = 10_000.0;
-/// Pairs priced against these convert cleanly to dollars, so they win ties.
-const PREFERRED_QUOTES: [&str; 3] = [
+/// CoinGecko's Solana on-chain history starts here (1 May 2026): even pools from 2021
+/// report this as `pool_created_at` and have no candles before it.
+pub const HISTORY_START: i64 = 1_777_593_600;
+/// A token is only priced from pools whose other side is one of these. A pool's USD
+/// "liquidity" counts both sides, so a worthless token with a made-up price can make a
+/// pool look like it holds billions (seen 3 Dec: "MONERO / SOL", $2.1B, created a day earlier).
+const ANCHORS: [&str; 3] = [
     "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
     "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", // USDT
     crate::tx::WSOL,
@@ -79,12 +84,13 @@ impl CoinGecko {
         );
         parse_candles(&self.get(&url).await?)
     }
-}
 
-impl CoinGecko {
     /// The last candle that fully closed before `ts`, from the best pool that has one.
     /// Tries the top 3 ranked pools: an older swap may predate today's best pool.
     pub async fn price_before(&self, mint: &str, ts: i64) -> Result<(Pool, Candle), String> {
+        if ts < HISTORY_START {
+            return Err(format!("CoinGecko's on-chain prices start on {}, and this swap is older", &iso(HISTORY_START)[..10]));
+        }
         let mut tried = Vec::new();
         for pool in self.pools(mint, ts).await?.into_iter().take(3) {
             match self.candles(&pool, ts, 5).await {
@@ -101,13 +107,13 @@ impl CoinGecko {
     }
 }
 
-/// Pools above the liquidity floor: stablecoin/SOL pairs first, each group by 24h volume
-/// (the API already sorts by volume). Today's best pool may not have existed at an older
-/// swap's time, so callers fall back down this list.
+/// Pools above the liquidity floor whose other side is an anchor (SOL, USDC, USDT), in the
+/// API's order (busiest first). Today's best pool may not have existed at an older swap's
+/// time, so callers fall back down this list.
 pub fn rank_pools(body: &Value, mint: &str) -> Vec<Pool> {
     let id = format!("solana_{mint}");
     let Some(list) = body["data"].as_array() else { return Vec::new() };
-    let candidates: Vec<(Pool, bool)> = list.iter().filter_map(|p| {
+    list.iter().filter_map(|p| {
         let a = &p["attributes"];
         let liquidity_usd: f64 = a["reserve_in_usd"].as_str()?.parse().ok()?;
         if liquidity_usd < MIN_LIQUIDITY_USD {
@@ -116,18 +122,17 @@ pub fn rank_pools(body: &Value, mint: &str) -> Vec<Pool> {
         let rel = &p["relationships"];
         let (side, other) = if rel["base_token"]["data"]["id"] == id.as_str() { ("base", "quote_token") } else { ("quote", "base_token") };
         let other_mint = rel[other]["data"]["id"].as_str()?.trim_start_matches("solana_");
-        let pool = Pool {
+        if !ANCHORS.contains(&other_mint) {
+            return None;
+        }
+        Some(Pool {
             address: a["address"].as_str()?.to_string(),
             name: a["name"].as_str().unwrap_or("").to_string(),
             liquidity_usd,
             side,
             created_at: a["pool_created_at"].as_str().unwrap_or("").to_string(),
-        };
-        Some((pool, PREFERRED_QUOTES.contains(&other_mint)))
-    }).collect();
-    let (mut pools, others): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|(_, pref)| *pref);
-    pools.extend(others);
-    pools.into_iter().map(|(pool, _)| pool).collect()
+        })
+    }).collect()
 }
 
 /// Unix seconds → "YYYY-MM-DDTHH:MM:SSZ", so it compares as text with `pool_created_at`.
@@ -168,22 +173,23 @@ mod tests {
     }
 
     #[test]
-    fn skips_wash_pools_and_prefers_stable_pairs() {
-        // Sorted by volume, like the API. Shapes from the 2 Dec test: wash pools with near-zero liquidity.
+    fn only_real_liquidity_against_an_anchor_counts() {
+        // Sorted by volume, like the API. Shapes from the 2 and 3 Dec tests.
         let body = json!({"data": [
-            pool("wash", "AGORA", crate::tx::WSOL, "0.001472061439"),
-            pool("other", crate::tx::WSOL, "XTEN", "209547.0006"),
+            pool("wash", "AGORA", crate::tx::WSOL, "0.001472061439"),       // near-zero liquidity
+            pool("fake", "MONERO", crate::tx::WSOL, "2113952009"),          // "$2.1B", fake-priced token
             pool("sol-usdc", crate::tx::WSOL, "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "19113990.6524"),
         ]});
         let p = rank_pools(&body, crate::tx::WSOL);
-        assert_eq!(p.iter().map(|p| p.address.as_str()).collect::<Vec<_>>(), ["sol-usdc", "other"]);
+        assert_eq!(p.iter().map(|p| p.address.as_str()).collect::<Vec<_>>(), ["sol-usdc"]);
         assert_eq!(p[0].side, "base");
     }
 
     #[test]
     fn knows_when_the_token_is_the_quote_side() {
-        let body = json!({"data": [pool("bonk-sol", "BONK", crate::tx::WSOL, "500000")]});
-        assert_eq!(rank_pools(&body, crate::tx::WSOL)[0].side, "quote");
+        let usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+        let body = json!({"data": [pool("sol-usdc", crate::tx::WSOL, usdc, "500000")]});
+        assert_eq!(rank_pools(&body, usdc)[0].side, "quote");
     }
 
     #[test]
