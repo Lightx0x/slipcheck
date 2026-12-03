@@ -83,7 +83,10 @@ pub struct Swap {
 pub enum NotSwap {
     Failed,
     NothingMoved,
-    OneSided,
+    /// Assets only left the wallet (a transfer or payment), never arrived.
+    OnlyOut(usize),
+    /// Assets only arrived (a transfer, claim or airdrop), never left.
+    OnlyIn(usize),
     Complex(usize),
 }
 
@@ -92,7 +95,8 @@ impl std::fmt::Display for NotSwap {
         match self {
             NotSwap::Failed => write!(f, "the transaction failed, so nothing was swapped"),
             NotSwap::NothingMoved => write!(f, "no tokens changed hands in this transaction"),
-            NotSwap::OneSided => write!(f, "only one asset changed, so this isn't a swap"),
+            NotSwap::OnlyOut(_) => write!(f, "assets only left this wallet (a transfer or payment), so this isn't a swap"),
+            NotSwap::OnlyIn(_) => write!(f, "assets only arrived in this wallet (a transfer, claim or airdrop), so this isn't a swap"),
             NotSwap::Complex(n) => write!(f, "{n} assets changed; only simple one-for-one swaps are checked"),
         }
     }
@@ -156,7 +160,8 @@ impl Tx {
                 fee_lamports: m.fee,
                 rent_lamports: rent,
             }),
-            (o, i) if o + i == 1 => Err(NotSwap::OneSided),
+            (o, 0) => Err(NotSwap::OnlyOut(o)),
+            (0, i) => Err(NotSwap::OnlyIn(i)),
             (o, i) => Err(NotSwap::Complex(o + i)),
         }
     }
@@ -190,8 +195,14 @@ mod tests {
     }
 
     #[test]
-    fn arbitrage_loop_is_one_sided() {
-        assert_eq!(fixture("swap2").swap().unwrap_err(), NotSwap::OneSided);
+    fn arbitrage_loop_only_brings_sol_in() {
+        assert_eq!(fixture("swap2").swap().unwrap_err(), NotSwap::OnlyIn(1));
+    }
+
+    #[test]
+    fn usdc_sent_out_with_recipient_account_rent_is_not_a_swap() {
+        // Legacy tx: all USDC sent out, plus SOL paid to open the recipient's token account.
+        assert_eq!(fixture("twoout").swap().unwrap_err(), NotSwap::OnlyOut(2));
     }
 
     #[test]

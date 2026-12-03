@@ -25,6 +25,7 @@ pub struct Pool {
     pub name: String,
     pub liquidity_usd: f64,
     pub side: &'static str, // "base" or "quote"
+    pub created_at: String, // RFC 3339, e.g. "2026-05-01T00:00:06Z"
 }
 
 /// One OHLCV candle: start time (unix seconds), open, high, low, close in USD, volume.
@@ -53,14 +54,21 @@ impl CoinGecko {
         Ok(body)
     }
 
-    /// Pools with real liquidity for this token, best first (see `rank_pools`).
-    pub async fn pools(&self, mint: &str) -> Result<Vec<Pool>, String> {
-        let body = self.get(&format!("{BASE}/tokens/{mint}/pools?sort=h24_volume_usd_desc")).await?;
-        let pools = rank_pools(&body, mint);
-        if pools.is_empty() {
-            return Err(format!("no pool with at least ${MIN_LIQUIDITY_USD} liquidity for {mint}"));
+    /// Pools with real liquidity that already existed at `ts`, best first (see `rank_pools`).
+    /// Looks at up to 3 pages: older swaps may predate today's busiest pools.
+    pub async fn pools(&self, mint: &str, ts: i64) -> Result<Vec<Pool>, String> {
+        let before = iso(ts);
+        for page in 1..=3 {
+            let body = self.get(&format!("{BASE}/tokens/{mint}/pools?sort=h24_volume_usd_desc&page={page}")).await?;
+            let pools: Vec<Pool> = rank_pools(&body, mint).into_iter().filter(|p| p.created_at.as_str() < before.as_str()).collect();
+            if !pools.is_empty() {
+                return Ok(pools);
+            }
+            if body["data"].as_array().map_or(true, |d| d.is_empty()) {
+                break;
+            }
         }
-        Ok(pools)
+        Err(format!("no pool with at least ${MIN_LIQUIDITY_USD} liquidity existed for {mint} at {before}"))
     }
 
     /// Minute candles for `side` of `pool` up to `before` (unix seconds), newest first.
@@ -78,7 +86,7 @@ impl CoinGecko {
     /// Tries the top 3 ranked pools: an older swap may predate today's best pool.
     pub async fn price_before(&self, mint: &str, ts: i64) -> Result<(Pool, Candle), String> {
         let mut tried = Vec::new();
-        for pool in self.pools(mint).await?.into_iter().take(3) {
+        for pool in self.pools(mint, ts).await?.into_iter().take(3) {
             match self.candles(&pool, ts, 5).await {
                 Ok(candles) => {
                     if let Some(c) = candles.into_iter().find(|c| c.t + 60 <= ts) {
@@ -113,12 +121,29 @@ pub fn rank_pools(body: &Value, mint: &str) -> Vec<Pool> {
             name: a["name"].as_str().unwrap_or("").to_string(),
             liquidity_usd,
             side,
+            created_at: a["pool_created_at"].as_str().unwrap_or("").to_string(),
         };
         Some((pool, PREFERRED_QUOTES.contains(&other_mint)))
     }).collect();
     let (mut pools, others): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|(_, pref)| *pref);
     pools.extend(others);
     pools.into_iter().map(|(pool, _)| pool).collect()
+}
+
+/// Unix seconds → "YYYY-MM-DDTHH:MM:SSZ", so it compares as text with `pool_created_at`.
+pub fn iso(ts: i64) -> String {
+    let (days, secs) = (ts.div_euclid(86_400), ts.rem_euclid(86_400));
+    // Days since 1970-01-01 → civil date (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3_600, secs / 60 % 60, secs % 60)
 }
 
 pub fn parse_candles(body: &Value) -> Result<Vec<Candle>, String> {
@@ -159,6 +184,13 @@ mod tests {
     fn knows_when_the_token_is_the_quote_side() {
         let body = json!({"data": [pool("bonk-sol", "BONK", crate::tx::WSOL, "500000")]});
         assert_eq!(rank_pools(&body, crate::tx::WSOL)[0].side, "quote");
+    }
+
+    #[test]
+    fn formats_times_like_pool_created_at() {
+        assert_eq!(iso(1760094801), "2025-10-10T11:13:21Z"); // the 10 Oct 2025 swap
+        assert_eq!(iso(0), "1970-01-01T00:00:00Z");
+        assert!(iso(1760094801).as_str() < "2026-05-01T00:00:06Z"); // predates today's SOL/USDC pool
     }
 
     #[test]
