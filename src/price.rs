@@ -53,10 +53,14 @@ impl CoinGecko {
         Ok(body)
     }
 
-    /// The busiest pool with real liquidity for this token.
-    pub async fn pool(&self, mint: &str) -> Result<Pool, String> {
+    /// Pools with real liquidity for this token, best first (see `rank_pools`).
+    pub async fn pools(&self, mint: &str) -> Result<Vec<Pool>, String> {
         let body = self.get(&format!("{BASE}/tokens/{mint}/pools?sort=h24_volume_usd_desc")).await?;
-        pick_pool(&body, mint).ok_or_else(|| format!("no pool with at least ${MIN_LIQUIDITY_USD} liquidity for {mint}"))
+        let pools = rank_pools(&body, mint);
+        if pools.is_empty() {
+            return Err(format!("no pool with at least ${MIN_LIQUIDITY_USD} liquidity for {mint}"));
+        }
+        Ok(pools)
     }
 
     /// Minute candles for `side` of `pool` up to `before` (unix seconds), newest first.
@@ -65,15 +69,37 @@ impl CoinGecko {
             "{BASE}/pools/{}/ohlcv/minute?aggregate=1&before_timestamp={before}&limit={limit}&currency=usd&token={}",
             pool.address, pool.side
         );
-        Ok(parse_candles(&self.get(&url).await?))
+        parse_candles(&self.get(&url).await?)
     }
 }
 
-/// Highest-volume pool above the liquidity floor, preferring stablecoin/SOL pairs.
-/// The API already sorts by 24h volume, so the first match in each pass is the busiest.
-pub fn pick_pool(body: &Value, mint: &str) -> Option<Pool> {
+impl CoinGecko {
+    /// The last candle that fully closed before `ts`, from the best pool that has one.
+    /// Tries the top 3 ranked pools: an older swap may predate today's best pool.
+    pub async fn price_before(&self, mint: &str, ts: i64) -> Result<(Pool, Candle), String> {
+        let mut tried = Vec::new();
+        for pool in self.pools(mint).await?.into_iter().take(3) {
+            match self.candles(&pool, ts, 5).await {
+                Ok(candles) => {
+                    if let Some(c) = candles.into_iter().find(|c| c.t + 60 <= ts) {
+                        return Ok((pool, c));
+                    }
+                    tried.push(format!("{}: no candle", pool.name));
+                }
+                Err(e) => tried.push(format!("{}: {e}", pool.name)),
+            }
+        }
+        Err(format!("no price before the swap for {mint} ({})", tried.join("; ")))
+    }
+}
+
+/// Pools above the liquidity floor: stablecoin/SOL pairs first, each group by 24h volume
+/// (the API already sorts by volume). Today's best pool may not have existed at an older
+/// swap's time, so callers fall back down this list.
+pub fn rank_pools(body: &Value, mint: &str) -> Vec<Pool> {
     let id = format!("solana_{mint}");
-    let candidates: Vec<(Pool, bool)> = body["data"].as_array()?.iter().filter_map(|p| {
+    let Some(list) = body["data"].as_array() else { return Vec::new() };
+    let candidates: Vec<(Pool, bool)> = list.iter().filter_map(|p| {
         let a = &p["attributes"];
         let liquidity_usd: f64 = a["reserve_in_usd"].as_str()?.parse().ok()?;
         if liquidity_usd < MIN_LIQUIDITY_USD {
@@ -90,15 +116,17 @@ pub fn pick_pool(body: &Value, mint: &str) -> Option<Pool> {
         };
         Some((pool, PREFERRED_QUOTES.contains(&other_mint)))
     }).collect();
-    let preferred = candidates.iter().find(|(_, pref)| *pref);
-    preferred.or(candidates.first()).map(|(pool, _)| pool.clone())
+    let (mut pools, others): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|(_, pref)| *pref);
+    pools.extend(others);
+    pools.into_iter().map(|(pool, _)| pool).collect()
 }
 
-pub fn parse_candles(body: &Value) -> Vec<Candle> {
+pub fn parse_candles(body: &Value) -> Result<Vec<Candle>, String> {
     #[derive(Deserialize)]
     struct Row(i64, f64, f64, f64, f64, f64);
-    let rows: Vec<Row> = serde_json::from_value(body["data"]["attributes"]["ohlcv_list"].clone()).unwrap_or_default();
-    rows.into_iter().map(|Row(t, open, high, low, close, volume)| Candle { t, open, high, low, close, volume }).collect()
+    let rows: Vec<Row> = serde_json::from_value(body["data"]["attributes"]["ohlcv_list"].clone())
+        .map_err(|e| format!("unexpected candle response ({e}): {body}"))?;
+    Ok(rows.into_iter().map(|Row(t, open, high, low, close, volume)| Candle { t, open, high, low, close, volume }).collect())
 }
 
 #[cfg(test)]
@@ -122,14 +150,15 @@ mod tests {
             pool("other", crate::tx::WSOL, "XTEN", "209547.0006"),
             pool("sol-usdc", crate::tx::WSOL, "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "19113990.6524"),
         ]});
-        let p = pick_pool(&body, crate::tx::WSOL).unwrap();
-        assert_eq!((p.address.as_str(), p.side), ("sol-usdc", "base"));
+        let p = rank_pools(&body, crate::tx::WSOL);
+        assert_eq!(p.iter().map(|p| p.address.as_str()).collect::<Vec<_>>(), ["sol-usdc", "other"]);
+        assert_eq!(p[0].side, "base");
     }
 
     #[test]
     fn knows_when_the_token_is_the_quote_side() {
         let body = json!({"data": [pool("bonk-sol", "BONK", crate::tx::WSOL, "500000")]});
-        assert_eq!(pick_pool(&body, crate::tx::WSOL).unwrap().side, "quote");
+        assert_eq!(rank_pools(&body, crate::tx::WSOL)[0].side, "quote");
     }
 
     #[test]
@@ -139,7 +168,7 @@ mod tests {
             [1796195400, 72.31325229688345, 72.31532094551643, 72.31325229688345, 72.31532094551643, 3254.3854811825895],
             [1796195340, 72.31637484713333, 72.31637484713333, 72.31325229688345, 72.31325229688345, 66277.1865090045]
         ]}}});
-        let c = parse_candles(&body);
+        let c = parse_candles(&body).unwrap();
         assert_eq!(c.len(), 2);
         assert_eq!(c[1].t, 1796195340);
         assert!((c[0].close - 72.3153).abs() < 1e-3);
