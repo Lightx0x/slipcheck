@@ -214,6 +214,14 @@ mod tests {
     }
 
     #[test]
+    fn real_phantom_swap() {
+        let s = fixture("own1").swap().unwrap();
+        assert_eq!((s.gave.mint.as_str(), s.gave.raw), (WSOL, 29_904_258));
+        assert_eq!(s.got.raw, 1_983_228);
+        assert_eq!((s.fee_lamports, s.rent_lamports), (46_162, 0));
+    }
+
+    #[test]
     fn token_to_sol() {
         let s = fixture("swap3").swap().unwrap();
         assert_eq!(s.gave.mint, "F48FcVZSX7yj17mN8ig4GQKY6gM4QK3gzRgxTrTegam4");
