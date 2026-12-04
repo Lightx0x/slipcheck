@@ -61,11 +61,12 @@ impl Step {
             Step::Minute => "minute",
         }
     }
-    /// How far back the noise band looks, in seconds.
+    /// How far back the noise band looks, in seconds. Short: the reference is seconds old,
+    /// so a whole minute's movement overstates the uncertainty (4 Dec test set).
     fn window(self) -> i64 {
         match self {
-            Step::Second => 60,
-            Step::Minute => 300,
+            Step::Second => 15,
+            Step::Minute => 120,
         }
     }
 }
@@ -81,9 +82,9 @@ pub struct Reference {
     pub age: i64,
     /// Highest high minus lowest low over the window before the swap, as a share of the close.
     pub band: f64,
-    /// Same window, closing prices only (ignores single-trade spikes). Measured side by side
-    /// with `band` on 4 Dec to choose the noise rule.
-    pub close_band: f64,
+    /// The candles in that window, oldest first (always includes `candle`), so two prices can
+    /// be compared second by second.
+    pub window: Vec<Candle>,
 }
 
 /// The pool a token is priced from, and which side of it the token is on.
@@ -228,7 +229,7 @@ impl CoinGecko {
         for &(step, limit, max_age) in steps {
             match self.candles(&pool, side, currency, step, ts, limit).await {
                 Ok(candles) => match reference(&candles, step, ts, max_age) {
-                    Some((candle, age, band, close_band)) => return Ok(Reference { pool, step, candle, age, band, close_band }),
+                    Some((candle, age, band, window)) => return Ok(Reference { pool, step, candle, age, band, window }),
                     None => tried.push(format!("{} {}: no candle within {max_age}s", pool.name, step.path())),
                 },
                 Err(e) => tried.push(format!("{} {}: {e}", pool.name, step.path())),
@@ -239,22 +240,22 @@ impl CoinGecko {
 }
 
 /// From candles (any order), the last one that closed at or before `ts`, how long before `ts`
-/// it closed, and two noise bands over the window before `ts`, as shares of that close:
-/// highest high - lowest low, and highest close - lowest close. Candles that end after `ts`
+/// it closed, the noise band (highest high - lowest low over the window before `ts`, as a
+/// share of that close) and the window's candles, oldest first. Candles that end after `ts`
 /// could contain the swap itself, so they never count.
-pub fn reference(candles: &[Candle], step: Step, ts: i64, max_age: i64) -> Option<(Candle, i64, f64, f64)> {
+pub fn reference(candles: &[Candle], step: Step, ts: i64, max_age: i64) -> Option<(Candle, i64, f64, Vec<Candle>)> {
     let closed = |c: &&Candle| c.t + step.secs() <= ts;
     let last = *candles.iter().filter(closed).max_by_key(|c| c.t)?;
     let age = ts - (last.t + step.secs());
     if age > max_age || last.close <= 0.0 {
         return None;
     }
-    let window: Vec<&Candle> = candles.iter().filter(closed).filter(|c| c.t >= ts - step.window()).collect();
-    let high = window.iter().map(|c| c.high).fold(last.high, f64::max);
-    let low = window.iter().map(|c| c.low).fold(last.low, f64::min);
-    let close_high = window.iter().map(|c| c.close).fold(last.close, f64::max);
-    let close_low = window.iter().map(|c| c.close).fold(last.close, f64::min);
-    Some((last, age, (high - low) / last.close, (close_high - close_low) / last.close))
+    let from = (ts - step.window()).min(last.t);
+    let mut window: Vec<Candle> = candles.iter().filter(closed).filter(|c| c.t >= from).copied().collect();
+    window.sort_by_key(|c| c.t);
+    let high = window.iter().map(|c| c.high).fold(f64::MIN, f64::max);
+    let low = window.iter().map(|c| c.low).fold(f64::MAX, f64::min);
+    Some((last, age, (high - low) / last.close, window))
 }
 
 /// SOL's or USDC's side of the known SOL/USDC pool.
@@ -382,11 +383,11 @@ mod tests {
     #[test]
     fn the_candle_holding_the_swap_never_counts() {
         // Swap at second 1000; the candle starting at 1000 may contain the swap itself.
-        let c = [candle(1000, 90.0, 110.0, 105.0), candle(998, 99.9, 100.1, 100.0), candle(950, 99.0, 101.0, 100.5)];
-        let (last, age, band, close_band) = reference(&c, Step::Second, 1000, 60).unwrap();
+        let c = [candle(1000, 90.0, 110.0, 105.0), candle(998, 99.9, 100.1, 100.0), candle(990, 99.0, 101.0, 100.5), candle(950, 50.0, 150.0, 100.0)];
+        let (last, age, band, window) = reference(&c, Step::Second, 1000, 60).unwrap();
         assert_eq!((last.t, age), (998, 1));
-        assert!((band - 0.02).abs() < 1e-9); // 101 - 99 over the last minute, on a close of 100
-        assert!((close_band - 0.005).abs() < 1e-9); // closes 100.5 and 100: spikes ignored
+        assert!((band - 0.02).abs() < 1e-9); // 101 - 99 over the last 15 s, on a close of 100
+        assert_eq!(window.iter().map(|c| c.t).collect::<Vec<_>>(), [990, 998]); // 950 is too old
     }
 
     #[test]

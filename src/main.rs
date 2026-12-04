@@ -50,8 +50,8 @@ async fn check(http: &reqwest::Client, cg: &price::CoinGecko, arg: &str) {
         match tokio::join!(cg.rate_before(pool, ts), cg.price_before(&swap.gave.mint, ts)) {
             (Ok(rate), Ok(usd)) => {
                 println!(
-                    "rate  {} via {}{}, {:?} candle closed {}s before, market moved {:.3}% (closes {:.3}%)",
-                    rate.candle.close, rate.pool.name, liquidity(&rate.pool), rate.step, rate.age, rate.band * 100.0, rate.close_band * 100.0
+                    "rate  {} via {}{}, {:?} candle closed {}s before, market moved {:.3}%",
+                    rate.candle.close, rate.pool.name, liquidity(&rate.pool), rate.step, rate.age, rate.band * 100.0
                 );
                 print_receipt(&receipt::pair_receipt(gave_ui, gave_is_base, got_ui, &rate, &usd));
                 done = true;
@@ -65,8 +65,8 @@ async fn check(http: &reqwest::Client, cg: &price::CoinGecko, arg: &str) {
         for (leg, priced) in [(&swap.gave, &gave), (&swap.got, &got)] {
             match priced {
                 Ok(r) => println!(
-                    "price {}: ${} via {} ({}){}, {:?} candle closed {}s before, market moved {:.3}% (closes {:.3}%)",
-                    &leg.mint[..4], r.candle.close, r.pool.name, r.pool.side, liquidity(&r.pool), r.step, r.age, r.band * 100.0, r.close_band * 100.0
+                    "price {}: ${} via {} ({}){}, {:?} candle closed {}s before, market moved {:.3}%",
+                    &leg.mint[..4], r.candle.close, r.pool.name, r.pool.side, liquidity(&r.pool), r.step, r.age, r.band * 100.0
                 ),
                 Err(e) => println!("price {}: {e}", &leg.mint[..4]),
             }
@@ -87,7 +87,7 @@ fn liquidity(pool: &price::Pool) -> String {
 fn print_receipt(r: &receipt::Receipt) {
     println!("value gave ${:.4} · got ${:.4}", r.gave_usd, r.got_usd);
     println!("=>    {r}");
-    println!("      closes-only band {:.2}% (wicks {:.2}%) → {:?}", r.close_band_pct, r.band_pct, r.close_verdict);
+    println!("      rate between the two moved {:.3}% in the last 15 s", r.band_pct);
 }
 
 fn short(sig: &str) -> String {

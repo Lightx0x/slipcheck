@@ -24,9 +24,6 @@ pub struct Receipt {
     /// How far the two prices moved before the swap, in percent of what was given.
     pub band_pct: f64,
     pub verdict: Verdict,
-    /// The same, with the closes-only band (measured side by side on 4 Dec).
-    pub close_band_pct: f64,
-    pub close_verdict: Verdict,
 }
 
 /// `gave` and `got` are token amounts (already divided by decimals).
@@ -35,13 +32,27 @@ pub fn receipt(gave: f64, gave_ref: &Reference, got: f64, got_ref: &Reference) -
     let got_usd = got * got_ref.candle.close;
     let cost_usd = gave_usd - got_usd;
     let cost_pct = cost_usd / gave_usd * 100.0;
-    // Either price could have been anywhere in its band, so the uncertainties add up.
-    let band_pct = (gave_ref.band + got_ref.band) * 100.0;
-    let close_band_pct = (gave_ref.close_band + got_ref.close_band) * 100.0;
-    Receipt {
-        gave_usd, got_usd, cost_usd, cost_pct, band_pct, verdict: verdict(cost_pct, band_pct),
-        close_band_pct, close_verdict: verdict(cost_pct, close_band_pct),
-    }
+    let band_pct = ratio_band(gave_ref, got_ref) * 100.0;
+    Receipt { gave_usd, got_usd, cost_usd, cost_pct, band_pct, verdict: verdict(cost_pct, band_pct) }
+}
+
+/// How much the exchange rate between the two tokens moved before the swap, as a share of
+/// the rate used. Both USD prices often move together (JUP via JUP/SOL and USDC via SOL/USDC
+/// both swing with SOL); that shared movement cancels in the rate, so adding the two bands
+/// would overstate the noise (seen 4 Dec: 2.7% band on a quiet JUP swap). Each price is
+/// carried forward from its last close, second by second over both windows.
+fn ratio_band(a: &Reference, b: &Reference) -> f64 {
+    let closes = |r: &Reference| -> Vec<(i64, f64)> { r.window.iter().map(|c| (c.t + r.step.secs(), c.close)).collect() };
+    let (pa, pb) = (closes(a), closes(b));
+    let at = |p: &[(i64, f64)], t: i64| p.iter().rev().find(|x| x.0 <= t).or(p.first()).map(|x| x.1);
+    let mut times: Vec<i64> = pa.iter().chain(&pb).map(|x| x.0).collect();
+    times.sort_unstable();
+    times.dedup();
+    let rates: Vec<f64> = times.iter().filter_map(|&t| Some(at(&pa, t)? / at(&pb, t)?)).collect();
+    let (high, low) = rates.iter().fold((f64::MIN, f64::MAX), |(h, l), &r| (h.max(r), l.min(r)));
+    let rate = a.candle.close / b.candle.close;
+    // With a single moment there is no movement to measure: fall back to both bands added.
+    if rates.len() < 2 { a.band + b.band } else { (high - low) / rate }
 }
 
 impl std::fmt::Display for Receipt {
@@ -64,11 +75,8 @@ pub fn pair_receipt(gave: f64, gave_is_base: bool, got: f64, rate: &Reference, g
     let cost_pct = (market_got - got) / market_got * 100.0;
     let gave_usd = gave * gave_usd_ref.candle.close;
     let got_usd = gave_usd * got / market_got;
-    let (band_pct, close_band_pct) = (rate.band * 100.0, rate.close_band * 100.0);
-    Receipt {
-        gave_usd, got_usd, cost_usd: gave_usd - got_usd, cost_pct, band_pct, verdict: verdict(cost_pct, band_pct),
-        close_band_pct, close_verdict: verdict(cost_pct, close_band_pct),
-    }
+    let band_pct = rate.band * 100.0;
+    Receipt { gave_usd, got_usd, cost_usd: gave_usd - got_usd, cost_pct, band_pct, verdict: verdict(cost_pct, band_pct) }
 }
 
 fn verdict(cost_pct: f64, band_pct: f64) -> Verdict {
@@ -89,7 +97,7 @@ mod tests {
     fn at(close: f64, band: f64) -> Reference {
         let pool = Pool { address: String::new(), name: String::new(), liquidity_usd: 0.0, side: "base", other: String::new(), created_at: String::new() };
         let candle = Candle { t: 0, open: close, high: close, low: close, close, volume: 0.0 };
-        Reference { pool, step: Step::Second, candle, age: 1, band, close_band: band }
+        Reference { pool, step: Step::Second, candle, age: 1, band, window: vec![candle] }
     }
 
     #[test]
@@ -122,5 +130,27 @@ mod tests {
         // Buying SOL with 2 USDC at the same rate: the market gives 2 / 66.90 = 0.029895 SOL.
         let buy = pair_receipt(2.0, false, 0.0296, &rate, &at(1.0, 0.0));
         assert!((buy.cost_pct - 0.99).abs() < 0.01, "{}", buy.cost_pct);
+    }
+
+    fn series(closes: &[(i64, f64)]) -> Reference {
+        let mut r = at(closes.last().unwrap().1, 0.0);
+        r.window = closes.iter().map(|&(t, c)| Candle { t, open: c, high: c, low: c, close: c, volume: 1.0 }).collect();
+        r.candle = *r.window.last().unwrap();
+        r
+    }
+
+    #[test]
+    fn movement_both_prices_share_cancels_out() {
+        // JUP and USDC both priced via SOL: both USD prices rise 10% together → the rate is flat.
+        let jup = series(&[(0, 0.20), (5, 0.22)]);
+        let usdc = series(&[(0, 1.00), (5, 1.10)]);
+        assert!(ratio_band(&jup, &usdc) < 1e-9);
+    }
+
+    #[test]
+    fn movement_of_one_price_counts() {
+        let jup = series(&[(0, 0.20), (5, 0.21)]);
+        let usdc = series(&[(0, 1.00), (3, 1.00)]);
+        assert!((ratio_band(&jup, &usdc) - 0.01 / 0.21).abs() < 1e-9);
     }
 }
