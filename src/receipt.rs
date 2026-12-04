@@ -34,14 +34,7 @@ pub fn receipt(gave: f64, gave_ref: &Reference, got: f64, got_ref: &Reference) -
     let cost_pct = cost_usd / gave_usd * 100.0;
     // Either price could have been anywhere in its band, so the uncertainties add up.
     let band_pct = (gave_ref.band + got_ref.band) * 100.0;
-    let verdict = if cost_pct.abs() <= band_pct {
-        Verdict::WithinNoise
-    } else if cost_pct > 0.0 {
-        Verdict::Cost
-    } else {
-        Verdict::Better
-    };
-    Receipt { gave_usd, got_usd, cost_usd, cost_pct, band_pct, verdict }
+    Receipt { gave_usd, got_usd, cost_usd, cost_pct, band_pct, verdict: verdict(cost_pct, band_pct) }
 }
 
 impl std::fmt::Display for Receipt {
@@ -55,13 +48,36 @@ impl std::fmt::Display for Receipt {
     }
 }
 
+/// When the two tokens share one pool, use that pool's own rate: one market, one band.
+/// `rate` is the base token priced in the quote token; `gave_usd_ref` only sets the $ scale.
+pub fn pair_receipt(gave: f64, gave_is_base: bool, got: f64, rate: &Reference, gave_usd_ref: &Reference) -> Receipt {
+    let r = rate.candle.close;
+    // What the market would have given for `gave`, in the received token.
+    let market_got = if gave_is_base { gave * r } else { gave / r };
+    let cost_pct = (market_got - got) / market_got * 100.0;
+    let gave_usd = gave * gave_usd_ref.candle.close;
+    let got_usd = gave_usd * got / market_got;
+    let band_pct = rate.band * 100.0;
+    Receipt { gave_usd, got_usd, cost_usd: gave_usd - got_usd, cost_pct, band_pct, verdict: verdict(cost_pct, band_pct) }
+}
+
+fn verdict(cost_pct: f64, band_pct: f64) -> Verdict {
+    if cost_pct.abs() <= band_pct {
+        Verdict::WithinNoise
+    } else if cost_pct > 0.0 {
+        Verdict::Cost
+    } else {
+        Verdict::Better
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::price::{Candle, Pool, Step};
 
     fn at(close: f64, band: f64) -> Reference {
-        let pool = Pool { address: String::new(), name: String::new(), liquidity_usd: 0.0, side: "base", created_at: String::new() };
+        let pool = Pool { address: String::new(), name: String::new(), liquidity_usd: 0.0, side: "base", other: String::new(), created_at: String::new() };
         let candle = Candle { t: 0, open: close, high: close, low: close, close, volume: 0.0 };
         Reference { pool, step: Step::Second, candle, age: 1, band }
     }
@@ -84,5 +100,17 @@ mod tests {
     fn beating_the_market_by_more_than_the_noise_counts() {
         let r = receipt(1.0, &at(100.0, 0.001), 101.0, &at(1.0, 0.0));
         assert_eq!(r.verdict, Verdict::Better);
+    }
+
+    #[test]
+    fn one_pool_rate_works_in_both_directions() {
+        // SOL/USDC pool at 66.90 USDC per SOL; SOL is base.
+        let (rate, sol_usd) = (at(66.90, 0.0002), at(66.94, 0.0002));
+        let sell = pair_receipt(0.029904258, true, 1.983228, &rate, &sol_usd);
+        assert!((sell.cost_pct - 0.87).abs() < 0.01, "{}", sell.cost_pct);
+        assert_eq!(sell.verdict, Verdict::Cost);
+        // Buying SOL with 2 USDC at the same rate: the market gives 2 / 66.90 = 0.029895 SOL.
+        let buy = pair_receipt(2.0, false, 0.0296, &rate, &at(1.0, 0.0));
+        assert!((buy.cost_pct - 0.99).abs() < 0.01, "{}", buy.cost_pct);
     }
 }

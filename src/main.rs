@@ -43,24 +43,47 @@ async fn check(http: &reqwest::Client, cg: &price::CoinGecko, arg: &str) {
     println!("got   {} {}", swap.got.ui(), swap.got.mint);
     println!("fee   {} lamports · rent {} lamports", swap.fee_lamports, swap.rent_lamports);
 
-    let (gave, got) = tokio::join!(cg.price_before(&swap.gave.mint, swap.block_time), cg.price_before(&swap.got.mint, swap.block_time));
-    let t_prices = start.elapsed();
-
-    for (leg, priced) in [(&swap.gave, &gave), (&swap.got, &got)] {
-        match priced {
-            Ok(r) => println!(
-                "price {}: ${} via {} ({}, ${:.0} liquidity), {:?} candle closed {}s before, market moved {:.3}%",
-                &leg.mint[..4], r.candle.close, r.pool.name, r.pool.side, r.pool.liquidity_usd, r.step, r.age, r.band * 100.0
-            ),
-            Err(e) => println!("price {}: {e}", &leg.mint[..4]),
+    let (gave_ui, got_ui, ts) = (swap.gave.ui(), swap.got.ui(), swap.block_time);
+    match cg.shared_pool(&swap.gave.mint, &swap.got.mint, ts).await {
+        // Both tokens trade in one pool: use its own exchange rate (one market, one band).
+        Some((pool, gave_is_base)) => {
+            let (rate, usd) = tokio::join!(cg.rate_before(pool, ts), cg.price_before(&swap.gave.mint, ts));
+            match (rate, usd) {
+                (Ok(rate), Ok(usd)) => {
+                    println!(
+                        "rate  {} via {} (${:.0} liquidity), {:?} candle closed {}s before, market moved {:.3}%",
+                        rate.candle.close, rate.pool.name, rate.pool.liquidity_usd, rate.step, rate.age, rate.band * 100.0
+                    );
+                    print_receipt(&receipt::pair_receipt(gave_ui, gave_is_base, got_ui, &rate, &usd));
+                }
+                (Err(e), _) | (_, Err(e)) => println!("price: {e}"),
+            }
+        }
+        // Otherwise: each token's USD price from its own pool.
+        None => {
+            let (gave, got) = tokio::join!(cg.price_before(&swap.gave.mint, ts), cg.price_before(&swap.got.mint, ts));
+            for (leg, priced) in [(&swap.gave, &gave), (&swap.got, &got)] {
+                match priced {
+                    Ok(r) => println!(
+                        "price {}: ${} via {} ({}, ${:.0} liquidity), {:?} candle closed {}s before, market moved {:.3}%",
+                        &leg.mint[..4], r.candle.close, r.pool.name, r.pool.side, r.pool.liquidity_usd, r.step, r.age, r.band * 100.0
+                    ),
+                    Err(e) => println!("price {}: {e}", &leg.mint[..4]),
+                }
+            }
+            if let (Ok(g), Ok(r)) = (&gave, &got) {
+                print_receipt(&receipt::receipt(gave_ui, g, got_ui, r));
+            }
         }
     }
-    if let (Ok(g), Ok(r)) = (&gave, &got) {
-        let receipt = receipt::receipt(swap.gave.ui(), g, swap.got.ui(), r);
-        println!("value gave ${:.4} · got ${:.4}", receipt.gave_usd, receipt.got_usd);
-        println!("=>    {receipt}");
-    }
+    let t_prices = start.elapsed();
+
     println!("time  tx {:?} · prices {:?} · total {:?}", t_tx, t_prices - t_tx, start.elapsed());
+}
+
+fn print_receipt(r: &receipt::Receipt) {
+    println!("value gave ${:.4} · got ${:.4}", r.gave_usd, r.got_usd);
+    println!("=>    {r}");
 }
 
 fn short(sig: &str) -> String {

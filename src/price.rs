@@ -83,6 +83,8 @@ pub struct Pool {
     pub name: String,
     pub liquidity_usd: f64,
     pub side: &'static str, // "base" or "quote"
+    /// Mint of the token on the other side of the pool (always an anchor).
+    pub other: String,
     pub created_at: String, // RFC 3339, e.g. "2026-05-01T00:00:06Z"
 }
 
@@ -143,35 +145,66 @@ impl CoinGecko {
         Err(format!("no pool with at least ${MIN_LIQUIDITY_USD} liquidity existed for {mint} at {before}"))
     }
 
-    /// Candles for `side` of `pool` up to `before` (unix seconds), newest first.
-    pub async fn candles(&self, pool: &Pool, step: Step, before: i64, limit: u32) -> Result<Vec<Candle>, String> {
+    /// Candles for one side of `pool` up to `before` (unix seconds), newest first, priced in
+    /// `currency`: "usd", or "token" for the pool's own rate (the base token priced in the quote).
+    pub async fn candles(&self, pool: &Pool, side: &str, currency: &str, step: Step, before: i64, limit: u32) -> Result<Vec<Candle>, String> {
         let url = format!(
-            "{BASE}/pools/{}/ohlcv/{}?aggregate=1&before_timestamp={before}&limit={limit}&currency=usd&token={}",
-            pool.address, step.path(), pool.side
+            "{BASE}/pools/{}/ohlcv/{}?aggregate=1&before_timestamp={before}&limit={limit}&currency={currency}&token={side}",
+            pool.address, step.path()
         );
         parse_candles(&self.get(&url).await?)
     }
 
-    /// The market price just before `ts`: the last second candle that closed before the swap,
-    /// or the last minute candle if the pool hadn't traded in the last minute.
-    /// Tries the top 3 ranked pools: an older swap may predate today's best pool.
+    /// The market price in USD just before `ts`, from the best of the top 3 ranked pools
+    /// that has a recent candle (an older swap may predate today's best pool).
     pub async fn price_before(&self, mint: &str, ts: i64) -> Result<Reference, String> {
         if ts < HISTORY_START {
             return Err(format!("CoinGecko's on-chain prices start on {}, and this swap is older", &iso(HISTORY_START)[..10]));
         }
         let mut tried = Vec::new();
         for pool in self.pools(mint, ts).await?.into_iter().take(3) {
-            for (step, limit, max_age) in [(Step::Second, 120, MAX_SECOND_AGE), (Step::Minute, 10, MAX_MINUTE_AGE)] {
-                match self.candles(&pool, step, ts, limit).await {
-                    Ok(candles) => match reference(&candles, step, ts, max_age) {
-                        Some((candle, age, band)) => return Ok(Reference { pool, step, candle, age, band }),
-                        None => tried.push(format!("{} {}: no candle within {max_age}s", pool.name, step.path())),
-                    },
-                    Err(e) => tried.push(format!("{} {}: {e}", pool.name, step.path())),
-                }
+            let side = pool.side;
+            match self.reference_in(pool, side, "usd", ts).await {
+                Ok(r) => return Ok(r),
+                Err(e) => tried.push(e),
             }
         }
         Err(format!("no recent price before the swap for {mint} ({})", tried.join("; ")))
+    }
+
+    /// The pool's own exchange rate just before `ts`: its base token priced in its quote token.
+    pub async fn rate_before(&self, pool: Pool, ts: i64) -> Result<Reference, String> {
+        self.reference_in(pool, "base", "token", ts).await
+    }
+
+    /// When the two tokens trade directly against each other, the best pool that pairs them
+    /// (already existing at `ts`), and whether `a` is its base token.
+    pub async fn shared_pool(&self, a: &str, b: &str, ts: i64) -> Option<(Pool, bool)> {
+        if let Ok(pools) = self.pools(a, ts).await {
+            if let Some(p) = pools.into_iter().find(|p| p.other == b) {
+                let a_is_base = p.side == "base";
+                return Some((p, a_is_base));
+            }
+        }
+        let p = self.pools(b, ts).await.ok()?.into_iter().find(|p| p.other == a)?;
+        let a_is_base = p.side == "quote";
+        Some((p, a_is_base))
+    }
+
+    /// The last second candle that closed before the swap, or the last minute candle if the
+    /// pool hadn't traded in the last minute.
+    async fn reference_in(&self, pool: Pool, side: &str, currency: &str, ts: i64) -> Result<Reference, String> {
+        let mut tried = Vec::new();
+        for (step, limit, max_age) in [(Step::Second, 120, MAX_SECOND_AGE), (Step::Minute, 10, MAX_MINUTE_AGE)] {
+            match self.candles(&pool, side, currency, step, ts, limit).await {
+                Ok(candles) => match reference(&candles, step, ts, max_age) {
+                    Some((candle, age, band)) => return Ok(Reference { pool, step, candle, age, band }),
+                    None => tried.push(format!("{} {}: no candle within {max_age}s", pool.name, step.path())),
+                },
+                Err(e) => tried.push(format!("{} {}: {e}", pool.name, step.path())),
+            }
+        }
+        Err(tried.join("; "))
     }
 }
 
@@ -210,6 +243,7 @@ pub fn rank_pools(body: &Value, mint: &str) -> Vec<Pool> {
             return None;
         }
         Some(Pool {
+            other: other_mint.to_string(),
             address: a["address"].as_str()?.to_string(),
             name: a["name"].as_str().unwrap_or("").to_string(),
             liquidity_usd,
