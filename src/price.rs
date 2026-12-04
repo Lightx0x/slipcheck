@@ -105,9 +105,13 @@ impl CoinGecko {
     }
 
     async fn get(&self, url: &str) -> Result<Value, String> {
+        let start = Instant::now();
         let res = self.http.get(url).header("x-cg-pro-api-key", &self.key).send().await.map_err(|e| format!("CoinGecko unreachable: {e}"))?;
-        let status = res.status();
+        let (status, waited) = (res.status(), start.elapsed());
         let body: Value = res.json().await.map_err(|e| format!("unreadable CoinGecko response: {e}"))?;
+        // Per-call timing on stderr: time to first byte, then time to read the body.
+        let path = url.trim_start_matches(BASE).split('?').next().unwrap_or("");
+        eprintln!("      cg {:>5}ms +{:>4}ms body · {} {}", waited.as_millis(), (start.elapsed() - waited).as_millis(), status.as_u16(), path);
         if !status.is_success() {
             return Err(format!("CoinGecko {status}: {body}"));
         }
