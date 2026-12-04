@@ -228,4 +228,33 @@ mod tests {
         assert_eq!(s.gave.raw, 129_572_983);
         assert_eq!(s.got.mint, WSOL);
     }
+
+    // From the 4 Dec test set; amounts checked against Solscan.
+    #[test]
+    fn usdc_to_jup_on_jupiter_opening_a_token_account() {
+        let s = fixture("own2_usdc_jup").swap().unwrap();
+        assert_eq!((s.gave.mint.as_str(), s.gave.raw), ("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", 2_040_210));
+        assert_eq!((s.got.mint.as_str(), s.got.raw), ("JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN", 9_341_731));
+        assert_eq!((s.fee_lamports, s.rent_lamports), (64_941, 1_488_440));
+    }
+
+    #[test]
+    fn jup_to_sol_through_dflow() {
+        let s = fixture("own3_jup_sol").swap().unwrap();
+        assert_eq!((s.gave.raw, s.got.mint.as_str(), s.got.raw), (9_341_731, WSOL, 32_143_135));
+        assert_eq!((s.fee_lamports, s.rent_lamports), (12_247, 0));
+    }
+
+    #[test]
+    fn sol_to_zec_on_orca() {
+        let s = fixture("sol_zec_orca").swap().unwrap();
+        assert_eq!((s.gave.mint.as_str(), s.gave.raw), (WSOL, 9_712_069_040));
+        assert_eq!((s.got.mint.as_str(), s.got.raw), ("A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS", 68_353_326));
+    }
+
+    #[test]
+    fn three_pool_loop_back_to_sol_is_not_a_swap() {
+        // SOL -> CAR (Meteora) -> USDC (Raydium) -> SOL (Meteora): only a little SOL comes back.
+        assert_eq!(fixture("loop_meteora").swap().unwrap_err(), NotSwap::OnlyIn(1));
+    }
 }
