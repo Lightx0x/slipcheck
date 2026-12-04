@@ -81,6 +81,9 @@ pub struct Reference {
     pub age: i64,
     /// Highest high minus lowest low over the window before the swap, as a share of the close.
     pub band: f64,
+    /// Same window, closing prices only (ignores single-trade spikes). Measured side by side
+    /// with `band` on 4 Dec to choose the noise rule.
+    pub close_band: f64,
 }
 
 /// The pool a token is priced from, and which side of it the token is on.
@@ -203,6 +206,10 @@ impl CoinGecko {
             return Some((p, a_is_base));
         }
         for (x, y) in [(a, b), (b, a)] {
+            // x's ranked pools only pair x with anchors, so y must be one to be found there.
+            if !ANCHORS.contains(&y) {
+                continue;
+            }
             let Ok(pools) = self.pools(x, ts).await else { continue };
             let deepest = pools.iter().map(|p| p.liquidity_usd).fold(0.0, f64::max);
             if let Some(p) = pools.into_iter().find(|p| p.other == y && p.liquidity_usd >= deepest * SHARED_MIN_SHARE) {
@@ -221,7 +228,7 @@ impl CoinGecko {
         for &(step, limit, max_age) in steps {
             match self.candles(&pool, side, currency, step, ts, limit).await {
                 Ok(candles) => match reference(&candles, step, ts, max_age) {
-                    Some((candle, age, band)) => return Ok(Reference { pool, step, candle, age, band }),
+                    Some((candle, age, band, close_band)) => return Ok(Reference { pool, step, candle, age, band, close_band }),
                     None => tried.push(format!("{} {}: no candle within {max_age}s", pool.name, step.path())),
                 },
                 Err(e) => tried.push(format!("{} {}: {e}", pool.name, step.path())),
@@ -232,9 +239,10 @@ impl CoinGecko {
 }
 
 /// From candles (any order), the last one that closed at or before `ts`, how long before `ts`
-/// it closed, and the noise band: (highest high - lowest low) / close over the window before
-/// `ts`. Candles that end after `ts` could contain the swap itself, so they never count.
-pub fn reference(candles: &[Candle], step: Step, ts: i64, max_age: i64) -> Option<(Candle, i64, f64)> {
+/// it closed, and two noise bands over the window before `ts`, as shares of that close:
+/// highest high - lowest low, and highest close - lowest close. Candles that end after `ts`
+/// could contain the swap itself, so they never count.
+pub fn reference(candles: &[Candle], step: Step, ts: i64, max_age: i64) -> Option<(Candle, i64, f64, f64)> {
     let closed = |c: &&Candle| c.t + step.secs() <= ts;
     let last = *candles.iter().filter(closed).max_by_key(|c| c.t)?;
     let age = ts - (last.t + step.secs());
@@ -244,7 +252,9 @@ pub fn reference(candles: &[Candle], step: Step, ts: i64, max_age: i64) -> Optio
     let window: Vec<&Candle> = candles.iter().filter(closed).filter(|c| c.t >= ts - step.window()).collect();
     let high = window.iter().map(|c| c.high).fold(last.high, f64::max);
     let low = window.iter().map(|c| c.low).fold(last.low, f64::min);
-    Some((last, age, (high - low) / last.close))
+    let close_high = window.iter().map(|c| c.close).fold(last.close, f64::max);
+    let close_low = window.iter().map(|c| c.close).fold(last.close, f64::min);
+    Some((last, age, (high - low) / last.close, (close_high - close_low) / last.close))
 }
 
 /// SOL's or USDC's side of the known SOL/USDC pool.
@@ -373,9 +383,10 @@ mod tests {
     fn the_candle_holding_the_swap_never_counts() {
         // Swap at second 1000; the candle starting at 1000 may contain the swap itself.
         let c = [candle(1000, 90.0, 110.0, 105.0), candle(998, 99.9, 100.1, 100.0), candle(950, 99.0, 101.0, 100.5)];
-        let (last, age, band) = reference(&c, Step::Second, 1000, 60).unwrap();
+        let (last, age, band, close_band) = reference(&c, Step::Second, 1000, 60).unwrap();
         assert_eq!((last.t, age), (998, 1));
         assert!((band - 0.02).abs() < 1e-9); // 101 - 99 over the last minute, on a close of 100
+        assert!((close_band - 0.005).abs() < 1e-9); // closes 100.5 and 100: spikes ignored
     }
 
     #[test]

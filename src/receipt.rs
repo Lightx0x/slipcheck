@@ -24,6 +24,9 @@ pub struct Receipt {
     /// How far the two prices moved before the swap, in percent of what was given.
     pub band_pct: f64,
     pub verdict: Verdict,
+    /// The same, with the closes-only band (measured side by side on 4 Dec).
+    pub close_band_pct: f64,
+    pub close_verdict: Verdict,
 }
 
 /// `gave` and `got` are token amounts (already divided by decimals).
@@ -34,7 +37,11 @@ pub fn receipt(gave: f64, gave_ref: &Reference, got: f64, got_ref: &Reference) -
     let cost_pct = cost_usd / gave_usd * 100.0;
     // Either price could have been anywhere in its band, so the uncertainties add up.
     let band_pct = (gave_ref.band + got_ref.band) * 100.0;
-    Receipt { gave_usd, got_usd, cost_usd, cost_pct, band_pct, verdict: verdict(cost_pct, band_pct) }
+    let close_band_pct = (gave_ref.close_band + got_ref.close_band) * 100.0;
+    Receipt {
+        gave_usd, got_usd, cost_usd, cost_pct, band_pct, verdict: verdict(cost_pct, band_pct),
+        close_band_pct, close_verdict: verdict(cost_pct, close_band_pct),
+    }
 }
 
 impl std::fmt::Display for Receipt {
@@ -57,8 +64,11 @@ pub fn pair_receipt(gave: f64, gave_is_base: bool, got: f64, rate: &Reference, g
     let cost_pct = (market_got - got) / market_got * 100.0;
     let gave_usd = gave * gave_usd_ref.candle.close;
     let got_usd = gave_usd * got / market_got;
-    let band_pct = rate.band * 100.0;
-    Receipt { gave_usd, got_usd, cost_usd: gave_usd - got_usd, cost_pct, band_pct, verdict: verdict(cost_pct, band_pct) }
+    let (band_pct, close_band_pct) = (rate.band * 100.0, rate.close_band * 100.0);
+    Receipt {
+        gave_usd, got_usd, cost_usd: gave_usd - got_usd, cost_pct, band_pct, verdict: verdict(cost_pct, band_pct),
+        close_band_pct, close_verdict: verdict(cost_pct, close_band_pct),
+    }
 }
 
 fn verdict(cost_pct: f64, band_pct: f64) -> Verdict {
@@ -79,7 +89,7 @@ mod tests {
     fn at(close: f64, band: f64) -> Reference {
         let pool = Pool { address: String::new(), name: String::new(), liquidity_usd: 0.0, side: "base", other: String::new(), created_at: String::new() };
         let candle = Candle { t: 0, open: close, high: close, low: close, close, volume: 0.0 };
-        Reference { pool, step: Step::Second, candle, age: 1, band }
+        Reference { pool, step: Step::Second, candle, age: 1, band, close_band: band }
     }
 
     #[test]
