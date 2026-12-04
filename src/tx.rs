@@ -96,7 +96,7 @@ impl std::fmt::Display for NotSwap {
             NotSwap::Failed => write!(f, "the transaction failed, so nothing was swapped"),
             NotSwap::NothingMoved => write!(f, "no tokens changed hands in this transaction"),
             NotSwap::OnlyOut(_) => write!(f, "assets only left this wallet (a transfer or payment), so this isn't a swap"),
-            NotSwap::OnlyIn(_) => write!(f, "assets only arrived in this wallet (a transfer, claim or airdrop), so this isn't a swap"),
+            NotSwap::OnlyIn(_) => write!(f, "assets only arrived in this wallet (a transfer, a claim, an airdrop, or an arbitrage loop that ended where it started), so this isn't a swap"),
             NotSwap::Complex(n) => write!(f, "{n} assets changed; only simple one-for-one swaps are checked"),
         }
     }

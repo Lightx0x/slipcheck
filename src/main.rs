@@ -44,41 +44,44 @@ async fn check(http: &reqwest::Client, cg: &price::CoinGecko, arg: &str) {
     println!("fee   {} lamports · rent {} lamports", swap.fee_lamports, swap.rent_lamports);
 
     let (gave_ui, got_ui, ts) = (swap.gave.ui(), swap.got.ui(), swap.block_time);
-    match cg.shared_pool(&swap.gave.mint, &swap.got.mint, ts).await {
-        // Both tokens trade in one pool: use its own exchange rate (one market, one band).
-        Some((pool, gave_is_base)) => {
-            let (rate, usd) = tokio::join!(cg.rate_before(pool, ts), cg.price_before(&swap.gave.mint, ts));
-            match (rate, usd) {
-                (Ok(rate), Ok(usd)) => {
-                    println!(
-                        "rate  {} via {} (${:.0} liquidity), {:?} candle closed {}s before, market moved {:.3}%",
-                        rate.candle.close, rate.pool.name, rate.pool.liquidity_usd, rate.step, rate.age, rate.band * 100.0
-                    );
-                    print_receipt(&receipt::pair_receipt(gave_ui, gave_is_base, got_ui, &rate, &usd));
-                }
-                (Err(e), _) | (_, Err(e)) => println!("price: {e}"),
+    // Both tokens trade in one deep pool: use its own exchange rate (one market, one band).
+    let mut done = false;
+    if let Some((pool, gave_is_base)) = cg.shared_pool(&swap.gave.mint, &swap.got.mint, ts).await {
+        match tokio::join!(cg.rate_before(pool, ts), cg.price_before(&swap.gave.mint, ts)) {
+            (Ok(rate), Ok(usd)) => {
+                println!(
+                    "rate  {} via {}{}, {:?} candle closed {}s before, market moved {:.3}%",
+                    rate.candle.close, rate.pool.name, liquidity(&rate.pool), rate.step, rate.age, rate.band * 100.0
+                );
+                print_receipt(&receipt::pair_receipt(gave_ui, gave_is_base, got_ui, &rate, &usd));
+                done = true;
+            }
+            (Err(e), _) | (_, Err(e)) => println!("rate  no fresh shared-pool rate ({e}); pricing each token on its own"),
+        }
+    }
+    // Otherwise: each token's USD price from its own best pool.
+    if !done {
+        let (gave, got) = tokio::join!(cg.price_before(&swap.gave.mint, ts), cg.price_before(&swap.got.mint, ts));
+        for (leg, priced) in [(&swap.gave, &gave), (&swap.got, &got)] {
+            match priced {
+                Ok(r) => println!(
+                    "price {}: ${} via {} ({}){}, {:?} candle closed {}s before, market moved {:.3}%",
+                    &leg.mint[..4], r.candle.close, r.pool.name, r.pool.side, liquidity(&r.pool), r.step, r.age, r.band * 100.0
+                ),
+                Err(e) => println!("price {}: {e}", &leg.mint[..4]),
             }
         }
-        // Otherwise: each token's USD price from its own pool.
-        None => {
-            let (gave, got) = tokio::join!(cg.price_before(&swap.gave.mint, ts), cg.price_before(&swap.got.mint, ts));
-            for (leg, priced) in [(&swap.gave, &gave), (&swap.got, &got)] {
-                match priced {
-                    Ok(r) => println!(
-                        "price {}: ${} via {} ({}, ${:.0} liquidity), {:?} candle closed {}s before, market moved {:.3}%",
-                        &leg.mint[..4], r.candle.close, r.pool.name, r.pool.side, r.pool.liquidity_usd, r.step, r.age, r.band * 100.0
-                    ),
-                    Err(e) => println!("price {}: {e}", &leg.mint[..4]),
-                }
-            }
-            if let (Ok(g), Ok(r)) = (&gave, &got) {
-                print_receipt(&receipt::receipt(gave_ui, g, got_ui, r));
-            }
+        if let (Ok(g), Ok(r)) = (&gave, &got) {
+            print_receipt(&receipt::receipt(gave_ui, g, got_ui, r));
         }
     }
     let t_prices = start.elapsed();
 
     println!("time  tx {:?} · prices {:?} · total {:?}", t_tx, t_prices - t_tx, start.elapsed());
+}
+
+fn liquidity(pool: &price::Pool) -> String {
+    if pool.liquidity_usd > 0.0 { format!(" (${:.0} liquidity)", pool.liquidity_usd) } else { String::new() }
 }
 
 fn print_receipt(r: &receipt::Receipt) {

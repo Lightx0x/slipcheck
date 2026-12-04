@@ -19,8 +19,15 @@ pub const HISTORY_START: i64 = 1_777_593_600;
 const POOL_TTL: Duration = Duration::from_secs(3_600);
 /// A second candle older than this before the swap is too stale; fall back to minutes.
 const MAX_SECOND_AGE: i64 = 60;
-/// A minute candle older than this before the swap means no usable market price.
-const MAX_MINUTE_AGE: i64 = 900;
+/// A minute candle older than this before the swap is too stale to judge the swap against.
+const MAX_MINUTE_AGE: i64 = 120;
+/// A shared pool is only used if it holds at least this share of the token's deepest pool:
+/// a thin pool's rate can be minutes stale (seen 4 Dec: $67k JUP/USDC pool, 334 s old).
+const SHARED_MIN_SHARE: f64 = 0.5;
+/// The deep SOL/USDC pool (Orca). Known ahead, so SOL and USDC never wait on the pool-list
+/// call, the slowest and least predictable one (7–16 s spikes seen 4 Dec).
+const SOL_USDC: &str = "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE";
+const BOTH: [(Step, u32, i64); 2] = [(Step::Second, 120, MAX_SECOND_AGE), (Step::Minute, 10, MAX_MINUTE_AGE)];
 const ANCHORS: [&str; 3] = [
     "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
     "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", // USDT
@@ -166,9 +173,15 @@ impl CoinGecko {
             return Err(format!("CoinGecko's on-chain prices start on {}, and this swap is older", &iso(HISTORY_START)[..10]));
         }
         let mut tried = Vec::new();
+        if let Some(pool) = known_pool(mint).filter(|p| p.created_at < iso(ts)) {
+            match self.reference_in(pool.clone(), pool.side, "usd", ts, &BOTH).await {
+                Ok(r) => return Ok(r),
+                Err(e) => tried.push(e),
+            }
+        }
         for pool in self.pools(mint, ts).await?.into_iter().take(3) {
             let side = pool.side;
-            match self.reference_in(pool, side, "usd", ts).await {
+            match self.reference_in(pool, side, "usd", ts, &BOTH).await {
                 Ok(r) => return Ok(r),
                 Err(e) => tried.push(e),
             }
@@ -177,29 +190,35 @@ impl CoinGecko {
     }
 
     /// The pool's own exchange rate just before `ts`: its base token priced in its quote token.
+    /// Second candles only: a shared pool is only worth using while its rate is fresh.
     pub async fn rate_before(&self, pool: Pool, ts: i64) -> Result<Reference, String> {
-        self.reference_in(pool, "base", "token", ts).await
+        self.reference_in(pool, "base", "token", ts, &BOTH[..1]).await
     }
 
-    /// When the two tokens trade directly against each other, the best pool that pairs them
-    /// (already existing at `ts`), and whether `a` is its base token.
+    /// When the two tokens trade directly against each other, the pool that pairs them (if it
+    /// existed at `ts` and is deep enough), and whether `a` is its base token.
     pub async fn shared_pool(&self, a: &str, b: &str, ts: i64) -> Option<(Pool, bool)> {
-        if let Ok(pools) = self.pools(a, ts).await {
-            if let Some(p) = pools.into_iter().find(|p| p.other == b) {
-                let a_is_base = p.side == "base";
+        if let (Some(p), Some(_)) = (known_pool(a), known_pool(b)) {
+            let a_is_base = p.side == "base";
+            return Some((p, a_is_base));
+        }
+        for (x, y) in [(a, b), (b, a)] {
+            let Ok(pools) = self.pools(x, ts).await else { continue };
+            let deepest = pools.iter().map(|p| p.liquidity_usd).fold(0.0, f64::max);
+            if let Some(p) = pools.into_iter().find(|p| p.other == y && p.liquidity_usd >= deepest * SHARED_MIN_SHARE) {
+                // `p.side` is x's side; we need a's.
+                let a_is_base = (p.side == "base") == (x == a);
                 return Some((p, a_is_base));
             }
         }
-        let p = self.pools(b, ts).await.ok()?.into_iter().find(|p| p.other == a)?;
-        let a_is_base = p.side == "quote";
-        Some((p, a_is_base))
+        None
     }
 
-    /// The last second candle that closed before the swap, or the last minute candle if the
-    /// pool hadn't traded in the last minute.
-    async fn reference_in(&self, pool: Pool, side: &str, currency: &str, ts: i64) -> Result<Reference, String> {
+    /// The last candle that closed before the swap, trying each (step, limit, max age) in turn:
+    /// seconds first, then minutes if the pool hadn't traded in the last minute.
+    async fn reference_in(&self, pool: Pool, side: &str, currency: &str, ts: i64, steps: &[(Step, u32, i64)]) -> Result<Reference, String> {
         let mut tried = Vec::new();
-        for (step, limit, max_age) in [(Step::Second, 120, MAX_SECOND_AGE), (Step::Minute, 10, MAX_MINUTE_AGE)] {
+        for &(step, limit, max_age) in steps {
             match self.candles(&pool, side, currency, step, ts, limit).await {
                 Ok(candles) => match reference(&candles, step, ts, max_age) {
                     Some((candle, age, band)) => return Ok(Reference { pool, step, candle, age, band }),
@@ -226,6 +245,23 @@ pub fn reference(candles: &[Candle], step: Step, ts: i64, max_age: i64) -> Optio
     let high = window.iter().map(|c| c.high).fold(last.high, f64::max);
     let low = window.iter().map(|c| c.low).fold(last.low, f64::min);
     Some((last, age, (high - low) / last.close))
+}
+
+/// SOL's or USDC's side of the known SOL/USDC pool.
+fn known_pool(mint: &str) -> Option<Pool> {
+    let (side, other) = match mint {
+        m if m == crate::tx::WSOL => ("base", ANCHORS[0]),
+        m if m == ANCHORS[0] => ("quote", crate::tx::WSOL),
+        _ => return None,
+    };
+    Some(Pool {
+        address: SOL_USDC.to_string(),
+        name: "SOL / USDC".to_string(),
+        liquidity_usd: 0.0, // not fetched; 0 means unknown
+        side,
+        other: other.to_string(),
+        created_at: "2026-05-01T00:00:06Z".to_string(),
+    })
 }
 
 /// Pools above the liquidity floor whose other side is an anchor (SOL, USDC, USDT), in the
@@ -319,6 +355,14 @@ mod tests {
         assert_eq!(iso(1760094801), "2025-10-10T11:13:21Z"); // the 10 Oct 2025 swap
         assert_eq!(iso(0), "1970-01-01T00:00:00Z");
         assert!(iso(1760094801).as_str() < "2026-05-01T00:00:06Z"); // predates today's SOL/USDC pool
+    }
+
+    #[test]
+    fn sol_and_usdc_share_the_known_pool_from_opposite_sides() {
+        let (sol, usdc) = (known_pool(crate::tx::WSOL).unwrap(), known_pool(ANCHORS[0]).unwrap());
+        assert_eq!(sol.address, usdc.address);
+        assert_eq!((sol.side, usdc.side), ("base", "quote"));
+        assert!(known_pool("JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN").is_none());
     }
 
     fn candle(t: i64, low: f64, high: f64, close: f64) -> Candle {
