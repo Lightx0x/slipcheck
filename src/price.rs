@@ -173,6 +173,10 @@ impl CoinGecko {
     /// The market price in USD just before `ts`, from the best of the top 3 ranked pools
     /// that has a recent candle (an older swap may predate today's best pool).
     pub async fn price_before(&self, mint: &str, ts: i64) -> Result<Reference, String> {
+        self.usd_before(mint, ts).await.map(|r| peg(mint, r))
+    }
+
+    async fn usd_before(&self, mint: &str, ts: i64) -> Result<Reference, String> {
         if ts < HISTORY_START {
             return Err(format!("CoinGecko's on-chain prices start on {}, and this swap is older", &iso(HISTORY_START)[..10]));
         }
@@ -256,6 +260,22 @@ pub fn reference(candles: &[Candle], step: Step, ts: i64, max_age: i64) -> Optio
     let high = window.iter().map(|c| c.high).fold(f64::MIN, f64::max);
     let low = window.iter().map(|c| c.low).fold(f64::MAX, f64::min);
     Some((last, age, (high - low) / last.close, window))
+}
+
+/// USDC and USDT count as exactly $1 while their pool price is within this of $1. Their
+/// on-chain USD price is derived through SOL and carries SOL's moves (seen 4 Dec: USDC at
+/// $1.0034, moving 0.8% in 15 s); a real depeg beyond this still shows.
+const PEG_TOLERANCE: f64 = 0.02;
+
+/// A stablecoin's reference set to $1 with no movement, unless it has really left its peg.
+fn peg(mint: &str, mut r: Reference) -> Reference {
+    if ANCHORS[..2].contains(&mint) && (r.candle.close - 1.0).abs() <= PEG_TOLERANCE {
+        for c in r.window.iter_mut().chain(std::iter::once(&mut r.candle)) {
+            (c.open, c.high, c.low, c.close) = (1.0, 1.0, 1.0, 1.0);
+        }
+        r.band = 0.0;
+    }
+    r
 }
 
 /// SOL's or USDC's side of the known SOL/USDC pool.
@@ -374,6 +394,20 @@ mod tests {
         assert_eq!(sol.address, usdc.address);
         assert_eq!((sol.side, usdc.side), ("base", "quote"));
         assert!(known_pool("JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN").is_none());
+    }
+
+    #[test]
+    fn stablecoins_count_as_one_dollar_unless_depegged() {
+        let usdc = ANCHORS[0];
+        let at = |close: f64| Reference {
+            pool: known_pool(usdc).unwrap(), step: Step::Second, age: 0, band: 0.008,
+            candle: candle(10, close - 0.004, close + 0.004, close), window: vec![candle(5, 0.99, 1.01, 1.0), candle(10, close, close, close)],
+        };
+        let r = peg(usdc, at(1.0034));
+        assert_eq!((r.candle.close, r.band), (1.0, 0.0));
+        assert!(r.window.iter().all(|c| c.close == 1.0));
+        assert_eq!(peg(usdc, at(0.95)).candle.close, 0.95); // a real depeg stays visible
+        assert_eq!(peg(crate::tx::WSOL, at(1.0034)).candle.close, 1.0034); // only stablecoins
     }
 
     fn candle(t: i64, low: f64, high: f64, close: f64) -> Candle {
