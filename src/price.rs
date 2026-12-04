@@ -2,6 +2,9 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const BASE: &str = "https://pro-api.coingecko.com/api/v3/onchain/networks/solana";
 /// Pools holding less than this are ignored: their "volume" is often wash trading.
@@ -12,6 +15,12 @@ pub const HISTORY_START: i64 = 1_777_593_600;
 /// A token is only priced from pools whose other side is one of these. A pool's USD
 /// "liquidity" counts both sides, so a worthless token with a made-up price can make a
 /// pool look like it holds billions (seen 3 Dec: "MONERO / SOL", $2.1B, created a day earlier).
+/// A pool list stays good for this long: the busiest pool changes with trading, but slowly.
+const POOL_TTL: Duration = Duration::from_secs(3_600);
+/// A second candle older than this before the swap is too stale; fall back to minutes.
+const MAX_SECOND_AGE: i64 = 60;
+/// A minute candle older than this before the swap means no usable market price.
+const MAX_MINUTE_AGE: i64 = 900;
 const ANCHORS: [&str; 3] = [
     "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
     "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", // USDT
@@ -21,6 +30,50 @@ const ANCHORS: [&str; 3] = [
 pub struct CoinGecko {
     http: reqwest::Client,
     key: String,
+    /// Ranked pools per token mint (page 1 of the API's list), with when they were fetched.
+    pools_cache: Mutex<HashMap<String, (Instant, Vec<Pool>)>>,
+}
+
+/// Candle length. Second candles give the sharpest reference; minutes are the fallback.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step {
+    Second,
+    Minute,
+}
+
+impl Step {
+    pub fn secs(self) -> i64 {
+        match self {
+            Step::Second => 1,
+            Step::Minute => 60,
+        }
+    }
+    fn path(self) -> &'static str {
+        match self {
+            Step::Second => "second",
+            Step::Minute => "minute",
+        }
+    }
+    /// How far back the noise band looks, in seconds.
+    fn window(self) -> i64 {
+        match self {
+            Step::Second => 60,
+            Step::Minute => 300,
+        }
+    }
+}
+
+/// The market price just before a swap, and the market's movement leading up to it.
+#[derive(Debug, Clone)]
+pub struct Reference {
+    pub pool: Pool,
+    pub step: Step,
+    /// The last candle that fully closed before the swap's block time.
+    pub candle: Candle,
+    /// Seconds between that candle closing and the swap.
+    pub age: i64,
+    /// Highest high minus lowest low over the window before the swap, as a share of the close.
+    pub band: f64,
 }
 
 /// The pool a token is priced from, and which side of it the token is on.
@@ -46,7 +99,7 @@ pub struct Candle {
 
 impl CoinGecko {
     pub fn new(http: reqwest::Client, key: String) -> Self {
-        Self { http, key }
+        Self { http, key, pools_cache: Mutex::new(HashMap::new()) }
     }
 
     async fn get(&self, url: &str) -> Result<Value, String> {
@@ -60,12 +113,26 @@ impl CoinGecko {
     }
 
     /// Pools with real liquidity that already existed at `ts`, best first (see `rank_pools`).
-    /// Looks at up to 3 pages: older swaps may predate today's busiest pools.
+    /// Page 1 is cached per token for an hour; older swaps may need pages 2 and 3.
     pub async fn pools(&self, mint: &str, ts: i64) -> Result<Vec<Pool>, String> {
         let before = iso(ts);
-        for page in 1..=3 {
+        let existed = |pools: Vec<Pool>| -> Vec<Pool> { pools.into_iter().filter(|p| p.created_at.as_str() < before.as_str()).collect() };
+        let cached = self.pools_cache.lock().unwrap().get(mint).filter(|(at, _)| at.elapsed() < POOL_TTL).map(|(_, p)| p.clone());
+        let first = match cached {
+            Some(p) => p,
+            None => {
+                let p = rank_pools(&self.get(&format!("{BASE}/tokens/{mint}/pools?sort=h24_volume_usd_desc&page=1")).await?, mint);
+                self.pools_cache.lock().unwrap().insert(mint.to_string(), (Instant::now(), p.clone()));
+                p
+            }
+        };
+        let pools = existed(first);
+        if !pools.is_empty() {
+            return Ok(pools);
+        }
+        for page in 2..=3 {
             let body = self.get(&format!("{BASE}/tokens/{mint}/pools?sort=h24_volume_usd_desc&page={page}")).await?;
-            let pools: Vec<Pool> = rank_pools(&body, mint).into_iter().filter(|p| p.created_at.as_str() < before.as_str()).collect();
+            let pools = existed(rank_pools(&body, mint));
             if !pools.is_empty() {
                 return Ok(pools);
             }
@@ -76,35 +143,52 @@ impl CoinGecko {
         Err(format!("no pool with at least ${MIN_LIQUIDITY_USD} liquidity existed for {mint} at {before}"))
     }
 
-    /// Minute candles for `side` of `pool` up to `before` (unix seconds), newest first.
-    pub async fn candles(&self, pool: &Pool, before: i64, limit: u32) -> Result<Vec<Candle>, String> {
+    /// Candles for `side` of `pool` up to `before` (unix seconds), newest first.
+    pub async fn candles(&self, pool: &Pool, step: Step, before: i64, limit: u32) -> Result<Vec<Candle>, String> {
         let url = format!(
-            "{BASE}/pools/{}/ohlcv/minute?aggregate=1&before_timestamp={before}&limit={limit}&currency=usd&token={}",
-            pool.address, pool.side
+            "{BASE}/pools/{}/ohlcv/{}?aggregate=1&before_timestamp={before}&limit={limit}&currency=usd&token={}",
+            pool.address, step.path(), pool.side
         );
         parse_candles(&self.get(&url).await?)
     }
 
-    /// The last candle that fully closed before `ts`, from the best pool that has one.
+    /// The market price just before `ts`: the last second candle that closed before the swap,
+    /// or the last minute candle if the pool hadn't traded in the last minute.
     /// Tries the top 3 ranked pools: an older swap may predate today's best pool.
-    pub async fn price_before(&self, mint: &str, ts: i64) -> Result<(Pool, Candle), String> {
+    pub async fn price_before(&self, mint: &str, ts: i64) -> Result<Reference, String> {
         if ts < HISTORY_START {
             return Err(format!("CoinGecko's on-chain prices start on {}, and this swap is older", &iso(HISTORY_START)[..10]));
         }
         let mut tried = Vec::new();
         for pool in self.pools(mint, ts).await?.into_iter().take(3) {
-            match self.candles(&pool, ts, 5).await {
-                Ok(candles) => {
-                    if let Some(c) = candles.into_iter().find(|c| c.t + 60 <= ts) {
-                        return Ok((pool, c));
-                    }
-                    tried.push(format!("{}: no candle", pool.name));
+            for (step, limit, max_age) in [(Step::Second, 120, MAX_SECOND_AGE), (Step::Minute, 10, MAX_MINUTE_AGE)] {
+                match self.candles(&pool, step, ts, limit).await {
+                    Ok(candles) => match reference(&candles, step, ts, max_age) {
+                        Some((candle, age, band)) => return Ok(Reference { pool, step, candle, age, band }),
+                        None => tried.push(format!("{} {}: no candle within {max_age}s", pool.name, step.path())),
+                    },
+                    Err(e) => tried.push(format!("{} {}: {e}", pool.name, step.path())),
                 }
-                Err(e) => tried.push(format!("{}: {e}", pool.name)),
             }
         }
-        Err(format!("no price before the swap for {mint} ({})", tried.join("; ")))
+        Err(format!("no recent price before the swap for {mint} ({})", tried.join("; ")))
     }
+}
+
+/// From candles (any order), the last one that closed at or before `ts`, how long before `ts`
+/// it closed, and the noise band: (highest high - lowest low) / close over the window before
+/// `ts`. Candles that end after `ts` could contain the swap itself, so they never count.
+pub fn reference(candles: &[Candle], step: Step, ts: i64, max_age: i64) -> Option<(Candle, i64, f64)> {
+    let closed = |c: &&Candle| c.t + step.secs() <= ts;
+    let last = *candles.iter().filter(closed).max_by_key(|c| c.t)?;
+    let age = ts - (last.t + step.secs());
+    if age > max_age || last.close <= 0.0 {
+        return None;
+    }
+    let window: Vec<&Candle> = candles.iter().filter(closed).filter(|c| c.t >= ts - step.window()).collect();
+    let high = window.iter().map(|c| c.high).fold(last.high, f64::max);
+    let low = window.iter().map(|c| c.low).fold(last.low, f64::min);
+    Some((last, age, (high - low) / last.close))
 }
 
 /// Pools above the liquidity floor whose other side is an anchor (SOL, USDC, USDT), in the
@@ -197,6 +281,26 @@ mod tests {
         assert_eq!(iso(1760094801), "2025-10-10T11:13:21Z"); // the 10 Oct 2025 swap
         assert_eq!(iso(0), "1970-01-01T00:00:00Z");
         assert!(iso(1760094801).as_str() < "2026-05-01T00:00:06Z"); // predates today's SOL/USDC pool
+    }
+
+    fn candle(t: i64, low: f64, high: f64, close: f64) -> Candle {
+        Candle { t, open: close, high, low, close, volume: 1.0 }
+    }
+
+    #[test]
+    fn the_candle_holding_the_swap_never_counts() {
+        // Swap at second 1000; the candle starting at 1000 may contain the swap itself.
+        let c = [candle(1000, 90.0, 110.0, 105.0), candle(998, 99.9, 100.1, 100.0), candle(950, 99.0, 101.0, 100.5)];
+        let (last, age, band) = reference(&c, Step::Second, 1000, 60).unwrap();
+        assert_eq!((last.t, age), (998, 1));
+        assert!((band - 0.02).abs() < 1e-9); // 101 - 99 over the last minute, on a close of 100
+    }
+
+    #[test]
+    fn a_stale_candle_is_refused() {
+        let c = [candle(900, 99.0, 101.0, 100.0)];
+        assert!(reference(&c, Step::Second, 1000, 60).is_none()); // closed 99 s before the swap
+        assert_eq!(reference(&c, Step::Minute, 1000, 900).map(|r| r.1), Some(40)); // as a minute candle: 40 s
     }
 
     #[test]
