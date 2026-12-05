@@ -35,6 +35,8 @@ pub struct Market {
     pub age: i64,
     /// SOL's market price, when one leg is SOL: lets the network fee be shown in $.
     pub sol_usd: Option<f64>,
+    /// The band's lowest and highest rate, as (base, low, high, quote): 1 base = low..high quote.
+    pub range: Option<(String, f64, f64, String)>,
 }
 
 /// `input` is a signature, or (CLI only) a path to a saved getTransaction response.
@@ -66,23 +68,26 @@ async fn market(cg: &CoinGecko, swap: &tx::Swap) -> (Result<Market, String>, Str
     let (mut gave_symbol, mut got_symbol) = (short_mint(&swap.gave.mint), short_mint(&swap.got.mint));
     // Both tokens trade in one deep pool: use its own exchange rate (one market, one band).
     if let Some((pool, gave_is_base)) = cg.shared_pool(&swap.gave.mint, &swap.got.mint, ts).await {
-        if let (Ok(rate), Ok(usd)) = tokio::join!(cg.rate_before(pool, ts), cg.price_before(&swap.gave.mint, ts)) {
+        if let (Ok(rate), Ok(usd), sol) = tokio::join!(cg.rate_before(pool, ts), cg.price_before(&swap.gave.mint, ts), sol_lookup(cg, swap)) {
             let (base, quote) = symbols(&rate.pool.name);
             (gave_symbol, got_symbol) = if gave_is_base { (base.clone(), quote.clone()) } else { (quote.clone(), base.clone()) };
             let receipt = receipt::pair_receipt(gave, gave_is_base, got, &rate, &usd);
+            let low = rate.window.iter().map(|c| c.low).fold(f64::MAX, f64::min);
+            let high = rate.window.iter().map(|c| c.high).fold(f64::MIN, f64::max);
             let m = Market {
+                range: Some((base.clone(), low, high, quote.clone())),
                 lines: vec![format!("1 {base} = {} {quote}", sig(rate.candle.close))],
                 pools: vec![(rate.pool.name.clone(), rate.pool.address.clone())],
                 step: rate.step,
                 age: rate.age,
-                sol_usd: sol_usd(swap, &receipt),
+                sol_usd: sol_usd(swap, &receipt).or(sol),
                 receipt,
             };
             return (Ok(m), gave_symbol, got_symbol);
         }
     }
     // Otherwise: each token's USD price from its own best pool.
-    let (g, r) = tokio::join!(cg.price_before(&swap.gave.mint, ts), cg.price_before(&swap.got.mint, ts));
+    let (g, r, sol) = tokio::join!(cg.price_before(&swap.gave.mint, ts), cg.price_before(&swap.got.mint, ts), sol_lookup(cg, swap));
     if let Ok(g) = &g {
         gave_symbol = own_symbol(g);
     }
@@ -98,15 +103,26 @@ async fn market(cg: &CoinGecko, swap: &tx::Swap) -> (Result<Market, String>, Str
     if r.pool.address != g.pool.address {
         pools.push((r.pool.name.clone(), r.pool.address.clone()));
     }
+    let range = receipt::rate_range(&g, &r).map(|(low, high)| (gave_symbol.clone(), low, high, got_symbol.clone()));
     let m = Market {
+        range,
         lines: vec![format!("1 {gave_symbol} = ${}", sig(g.candle.close)), format!("1 {got_symbol} = ${}", sig(r.candle.close))],
         pools,
         step: if g.step == Step::Minute || r.step == Step::Minute { Step::Minute } else { Step::Second },
         age: g.age.max(r.age),
-        sol_usd: sol_usd(swap, &receipt),
+        sol_usd: sol_usd(swap, &receipt).or(sol),
         receipt,
     };
     (Ok(m), gave_symbol, got_symbol)
+}
+
+/// SOL's price just before the swap when neither leg is SOL (e.g. USDC -> JUP), so the network
+/// fee and the total can still be shown in $. Runs alongside the token prices.
+async fn sol_lookup(cg: &CoinGecko, swap: &tx::Swap) -> Option<f64> {
+    if swap.gave.mint == tx::WSOL || swap.got.mint == tx::WSOL {
+        return None;
+    }
+    cg.price_before(tx::WSOL, swap.block_time).await.ok().map(|r| r.candle.close)
 }
 
 /// SOL's market price, from whichever leg is SOL (both legs are valued at market).

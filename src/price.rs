@@ -63,7 +63,7 @@ impl Step {
     }
     /// How far back the noise band looks, in seconds. Short: the reference is seconds old,
     /// so a whole minute's movement overstates the uncertainty (4 Dec test set).
-    fn window(self) -> i64 {
+    pub fn window(self) -> i64 {
         match self {
             Step::Second => 15,
             Step::Minute => 120,

@@ -42,6 +42,17 @@ pub fn receipt(gave: f64, gave_ref: &Reference, got: f64, got_ref: &Reference) -
 /// would overstate the noise (seen 4 Dec: 2.7% band on a quiet JUP swap). Each price is
 /// carried forward from its last close, second by second over both windows.
 fn ratio_band(a: &Reference, b: &Reference) -> f64 {
+    let rate = a.candle.close / b.candle.close;
+    // With a single moment there is no movement to measure: fall back to both bands added.
+    match rate_range(a, b) {
+        Some((low, high)) => (high - low) / rate,
+        None => a.band + b.band,
+    }
+}
+
+/// Lowest and highest exchange rate (a's price / b's price) over the window, from each moment
+/// either price changed; None with fewer than two moments.
+pub fn rate_range(a: &Reference, b: &Reference) -> Option<(f64, f64)> {
     let closes = |r: &Reference| -> Vec<(i64, f64)> { r.window.iter().map(|c| (c.t + r.step.secs(), c.close)).collect() };
     let (pa, pb) = (closes(a), closes(b));
     let at = |p: &[(i64, f64)], t: i64| p.iter().rev().find(|x| x.0 <= t).or(p.first()).map(|x| x.1);
@@ -50,9 +61,7 @@ fn ratio_band(a: &Reference, b: &Reference) -> f64 {
     times.dedup();
     let rates: Vec<f64> = times.iter().filter_map(|&t| Some(at(&pa, t)? / at(&pb, t)?)).collect();
     let (high, low) = rates.iter().fold((f64::MIN, f64::MAX), |(h, l), &r| (h.max(r), l.min(r)));
-    let rate = a.candle.close / b.candle.close;
-    // With a single moment there is no movement to measure: fall back to both bands added.
-    if rates.len() < 2 { a.band + b.band } else { (high - low) / rate }
+    (rates.len() >= 2).then_some((low, high))
 }
 
 impl std::fmt::Display for Receipt {

@@ -4,8 +4,8 @@ use crate::check::{self, Card, Market, Outcome};
 use crate::price::{self, CoinGecko, Step};
 use crate::receipt::Verdict;
 use crate::tx::{self, Leg};
-use axum::extract::{Path, Query, State};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::extract::{Query, State};
+use axum::response::Html;
 use axum::{routing::get, Router};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -17,7 +17,7 @@ pub struct App {
     /// Text that must never reach a page: the RPC URL and the API keys.
     pub secrets: Vec<String>,
     /// Finished pages by signature. A finalized transaction never changes, so a receipt
-    /// (or a "not a swap") is final too; repeat checks and shared links are instant.
+    /// (or a "not a swap") is final too; repeat checks are instant.
     pub done: Mutex<HashMap<String, Done>>,
 }
 
@@ -27,7 +27,6 @@ pub struct Done {
     colour: &'static str,
     label: &'static str,
     first_took: f64,
-    meta: String,
     receipt: String,
     explain: String,
 }
@@ -45,40 +44,30 @@ pub struct Params {
 const EXAMPLE_SIG: &str = "2vFnooFRaNm9bZa3iNuyuMcc7BNfXXMu752RiL2BwsYtEuPh7hvmJhf8i2c7YenTTtwQCgRLatcetk6PL8S1A6gr";
 
 pub fn router(app: Arc<App>) -> Router {
-    Router::new().route("/", get(home)).route("/r/{sig}", get(shared)).with_state(app)
+    Router::new().route("/", get(home)).with_state(app)
 }
 
-/// The form submits to `/?sig=...`; a signature then moves to its own shareable address.
-async fn home(State(app): State<Arc<App>>, Query(p): Query<Params>) -> Response {
-    let input = p.sig.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    match &input {
-        Some(s) if matches!(kind(s), Kind::Signature) => Redirect::to(&format!("/r/{s}")).into_response(),
-        _ => page(&app, input).await.into_response(),
-    }
-}
-
-/// `/r/<signature>`: the receipt's own address, to share or bookmark.
-async fn shared(State(app): State<Arc<App>>, Path(sig): Path<String>) -> Html<String> {
-    page(&app, Some(sig)).await
+async fn home(State(app): State<Arc<App>>, Query(p): Query<Params>) -> Html<String> {
+    page(&app, p.sig.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())).await
 }
 
 async fn page(app: &App, input: Option<String>) -> Html<String> {
-    let (status, steps, receipt, explain, meta) = match &input {
-        None => (String::new(), String::new(), empty_receipt(), String::new(), String::new()),
+    let (status, steps, receipt, explain) = match &input {
+        None => (String::new(), String::new(), empty_receipt(), String::new()),
         Some(s) => match kind(s) {
             Kind::Signature => {
                 let cached = app.done.lock().unwrap().get(s).cloned();
                 match cached {
                     Some(d) => {
                         let text = format!("{} · 0.0s <span class=dim>(first check took {:.1}s)</span>", d.label, d.first_took);
-                        (pill(d.colour, &text), steps_cached(), d.receipt, d.explain, d.meta)
+                        (pill(d.colour, &text), steps_cached(), d.receipt, d.explain)
                     }
                     None => {
                         let started = std::time::Instant::now();
                         let outcome = scrub(check::check(&app.http, &app.cg, &app.rpc_url, s).await, &app.secrets);
                         let took = started.elapsed();
                         let (colour, label) = status(&outcome);
-                        let d = Done { colour, label, first_took: took.as_secs_f64(), receipt: render(&outcome), explain: explain(&outcome), meta: meta(&outcome) };
+                        let d = Done { colour, label, first_took: took.as_secs_f64(), receipt: render(&outcome), explain: explain(&outcome) };
                         if is_final(&outcome) {
                             let mut done = app.done.lock().unwrap();
                             if done.len() >= MAX_DONE {
@@ -87,36 +76,15 @@ async fn page(app: &App, input: Option<String>) -> Html<String> {
                             done.insert(s.clone(), d.clone());
                         }
                         let text = if colour == "red" { label.to_string() } else { format!("{label} · {:.1}s", took.as_secs_f64()) };
-                        (pill(colour, &text), steps(&outcome, took), d.receipt, d.explain, d.meta)
+                        (pill(colour, &text), steps(&outcome, took), d.receipt, d.explain)
                     }
                 }
             }
-            Kind::Address => (pill("amber", "Wallet mode is coming: paste one swap's signature for now"), String::new(), empty_receipt(), String::new(), String::new()),
-            Kind::Neither => (pill("red", "That isn't a Solana transaction signature"), String::new(), empty_receipt(), String::new(), String::new()),
+            Kind::Address => (pill("amber", "Wallet mode is coming: paste one swap's signature for now"), String::new(), empty_receipt(), String::new()),
+            Kind::Neither => (pill("red", "That isn't a Solana transaction signature"), String::new(), empty_receipt(), String::new()),
         },
     };
-    Html(layout(input.as_deref().unwrap_or(""), &status, &steps, &receipt, &explain, &meta))
-}
-
-/// Link-preview text for a shared receipt (X, Discord, chat apps): the verdict as the title,
-/// the amounts as the summary. Empty for anything that isn't a priced swap.
-fn meta(o: &Outcome) -> String {
-    let Outcome::Swap(c) = o else { return String::new() };
-    let Ok(m) = &c.market else { return String::new() };
-    let r = &m.receipt;
-    let title = match r.verdict {
-        Verdict::Cost => format!("This swap cost {} ({:.2}%) versus the market", usd(r.cost_usd), r.cost_pct),
-        Verdict::Better => format!("This swap beat the market by {} ({:.2}%)", usd(-r.cost_usd), -r.cost_pct),
-        Verdict::WithinNoise => "This swap was within normal market movement".to_string(),
-    };
-    let desc = format!(
-        "{} {} → {} {}, checked against the market price just before the swap. Prices: CoinGecko · amounts: Solana.",
-        amount(&c.swap.gave), c.gave_symbol, amount(&c.swap.got), c.got_symbol
-    );
-    let (title, desc) = (esc(&format!("{title} · Slipcheck")), esc(&desc));
-    format!(
-        r#"<meta property=og:title content="{title}"><meta property=og:description content="{desc}"><meta name=twitter:card content=summary><meta name=twitter:title content="{title}"><meta name=twitter:description content="{desc}">"#
-    )
+    Html(layout(input.as_deref().unwrap_or(""), &status, &steps, &receipt, &explain))
 }
 
 /// Safety net: errors shown to people never contain the RPC URL or a key, even if some
@@ -218,33 +186,50 @@ fn explain(outcome: &Outcome) -> String {
     let Ok(m) = &c.market else { return String::new() };
     let r = &m.receipt;
     let (gave, got) = (format!("{} {}", amount(&c.swap.gave), esc(&c.gave_symbol)), format!("{} {}", amount(&c.swap.got), esc(&c.got_symbol)));
-    let mut p = if m.lines.len() == 1 {
+    let signed = pct(-r.cost_pct);
+    let less_more = if r.cost_pct > 0.0 { "less" } else { "more" };
+    let age = m.age.max(1);
+    // 1: what was given, what it was worth, what came back.
+    let first = if m.lines.len() == 1 {
         // One shared pool: explain in the tokens themselves.
         let market_got = c.swap.got.ui() * r.gave_usd / r.got_usd;
         let gap = market_got - c.swap.got.ui();
         format!(
-            "You gave <b>{gave}</b>. At the market rate just before your swap ({}), that was worth <b>{} {sym}</b>. You got <b>{got}</b>. The difference, {} {sym}, is <b>{:.2}%</b> of what it was worth.",
+            "You gave <b>{gave}</b>. At the market rate {age}s before your swap ({}), that was worth <b>{} {sym}</b>. You got <b>{got}</b> which is {} {sym} {less_more} than it was worth (<b>{signed}</b>).",
             esc(&m.lines[0]),
             check::sig(market_got),
             check::sig(gap.abs()),
-            r.cost_pct.abs(),
             sym = esc(&c.got_symbol)
         )
     } else {
         format!(
-            "You gave <b>{gave}</b>, worth <b>{}</b> at the market price just before your swap. You got <b>{got}</b>, worth <b>{}</b>. The difference, {}, is <b>{:.2}%</b> of what you gave.",
+            "You gave <b>{gave}</b>, worth <b>{}</b> at the market price {age}s before your swap. You got <b>{got}</b>, worth <b>{}</b>, which is {} {less_more} than what you gave was worth (<b>{signed}</b>).",
             usd(r.gave_usd),
             usd(r.got_usd),
-            usd(r.cost_usd.abs()),
-            r.cost_pct.abs()
+            usd(r.cost_usd.abs())
         )
     };
-    p += &match r.verdict {
-        Verdict::Cost => format!(" In the 15 seconds before, the price only wobbled {:.2}%, so this gap is a real cost, not market movement.", r.band_pct),
-        Verdict::Better => format!(" You got more than the market rate, by more than the price wobbled in the 15 seconds before ({:.2}%).", r.band_pct),
-        Verdict::WithinNoise => format!(" But in the 15 seconds before, the price wobbled {:.2}%, more than this gap, so it can't be called a cost or a gain.", r.band_pct),
+    // 2: the range, how far off the "before" price could be from normal movement alone.
+    let w = m.step.window();
+    let window = if w >= 60 { format!("{} minutes", w / 60) } else { format!("{w} seconds") };
+    let range = match &m.range {
+        Some((base, low, high, quote)) => {
+            // Say it in the direction where one token buys more than one of the other:
+            // "1 SOL traded between 288.513 and 290.123 JUP", not "0.00344682 and 0.00346605 SOL".
+            let (one, (low, high), other) = if *high < 1.0 { (quote, (1.0 / high, 1.0 / low), base) } else { (base, (*low, *high), quote) };
+            format!(
+                "In the {window} before, 1 {} traded between {} and {} {}, a <b>{:.2}%</b> range.",
+                esc(one), check::sig(low), check::sig(high), esc(other), r.band_pct
+            )
+        }
+        None => format!("In the {window} before, the price moved within a <b>{:.2}%</b> range.", r.band_pct),
     };
-    p += " The network fee is paid to Solana, not lost in the swap.";
+    let verdict = match r.verdict {
+        Verdict::Cost => format!("{signed} is outside that range, so this is a real cost, not market movement."),
+        Verdict::Better => format!("{signed} is outside that range, so this is a real gain."),
+        Verdict::WithinNoise => format!("{signed} is inside that range, so it can't be told apart from market movement."),
+    };
+    let p = format!("{first}</p><p>{range} {verdict}");
     format!("<details class=explain open><summary>How this was worked out</summary><p>{p}</p></details>")
 }
 
@@ -307,27 +292,24 @@ fn market(c: &Card, m: &Market) -> String {
         );
     }
     h += "<hr class=dash>";
-    let headline = match r.verdict {
-        Verdict::Better => format!("+{} · {:.2}% better", usd(-r.cost_usd), -r.cost_pct),
-        _ => format!("{} · {:.2}%", usd(r.cost_usd), r.cost_pct),
-    };
-    // A gain under a "cost" label reads as a contradiction.
-    let label = if r.verdict == Verdict::Better { "VERSUS MARKET" } else { "SWAP COST" };
-    h += &format!(r#"<div class=row><b>{label}</b></div><div class=big>{headline}</div>"#);
-    h += &format!(
-        r#"<div class=row><span>Price wobble before swap</span><span>{:.2}%</span></div>"#,
-        r.band_pct
-    );
+    // One signed number from the swapper's side: minus = got less than market, plus = more.
+    let (diff, band) = (-r.cost_pct, r.band_pct);
+    h += &format!(r#"<div class=row><b>VERSUS MARKET</b></div><div class=big>{} · {}</div>"#, plus_usd(-r.cost_usd), pct(diff));
+    // Name the window, so the number reads as a method, not just "some time before".
+    let w = m.step.window();
+    let window = if w >= 60 { format!("{} min", w / 60) } else { format!("{w}s") };
+    // Just the size; "How this was worked out" gives the prices and what it means.
+    h += &format!(r#"<div class=row><span>{window} range before swap</span><span>{band:.2}%</span></div>"#);
     h += "<hr class=dash>";
     h += &fees(&c.swap, m.sol_usd);
     if let Some(sol) = m.sol_usd {
-        let total = r.cost_usd + c.swap.fee_lamports as f64 / 1e9 * sol;
-        // Swap gain minus the fee can still leave the wallet ahead: say so, not "cost -$x".
-        let (label, sign) = if total < 0.0 { ("NET GAIN", "+") } else { ("TOTAL COST", "") };
-        h += &format!(r#"<div class=row><b>{label}</b><b>{sign}{} · {:.2}%</b></div>"#, usd(total.abs()), total.abs() / r.gave_usd * 100.0);
+        // Versus market after the network fee, signed the same way.
+        let total = -r.cost_usd - c.swap.fee_lamports as f64 / 1e9 * sol;
+        let label = if total < 0.0 { "TOTAL LOSS WITH FEE" } else { "TOTAL GAIN WITH FEE" };
+        h += &format!(r#"<div class=row><b>{label}</b><b>{} · {}</b></div>"#, plus_usd(total), pct(total / r.gave_usd * 100.0));
     }
     let (class, stamp) = match r.verdict {
-        Verdict::Cost => ("cost", "COST — CHECKED"),
+        Verdict::Cost => ("cost", "COST CHECKED"),
         Verdict::Better => ("better", "BETTER THAN MARKET"),
         Verdict::WithinNoise => ("noise", "WITHIN MARKET MOVEMENT"),
     };
@@ -336,9 +318,9 @@ fn market(c: &Card, m: &Market) -> String {
 
 fn fees(s: &tx::Swap, sol_usd: Option<f64>) -> String {
     let sol = |lamports: f64| format!("{} SOL", trim(&format!("{:.9}", lamports / 1e9)));
-    let in_usd = |lamports: f64| sol_usd.map(|p| usd(lamports / 1e9 * p)).unwrap_or_default();
     let fee = s.fee_lamports as f64;
-    let mut h = row("NETWORK FEE", &sol(fee), &in_usd(fee));
+    // Signed like the rest of the receipt: the fee leaves the wallet.
+    let mut h = row("NETWORK FEE", &format!("−{}", sol(fee)), &sol_usd.map(|p| usd(-fee / 1e9 * p)).unwrap_or_default());
     if s.rent_lamports > 0 {
         let rent = s.rent_lamports as f64;
         h += &row("ACCOUNT DEPOSIT", &sol(rent), "refundable");
@@ -387,9 +369,18 @@ fn mark(class: &str) -> String {
     format!(r#"<svg class={class} viewBox="0 0 64 64" shape-rendering=crispEdges aria-hidden=true>{}</svg>"#, dots("currentColor"))
 }
 
-/// The same mark as the browser-tab icon, in the purple accent: clear on light and dark tabs.
+/// The tab icon uses the small mark: the same grid filled solid on a 16-unit canvas, so each
+/// cell lands on whole screen pixels and the tick stays readable at 16px.
 fn favicon() -> String {
-    let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' shape-rendering='crispEdges'>{}</svg>", dots("#9945ff"));
+    let mut d = String::new();
+    for (y, row) in PIXELS.iter().enumerate() {
+        for (x, c) in row.chars().enumerate() {
+            if c == '#' {
+                d += &format!("M{} {}h1v1h-1z", 3 + x, 2 + y);
+            }
+        }
+    }
+    let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'><path fill='#9945ff' d='{d}'/></svg>");
     format!("data:image/svg+xml,{}", svg.replace('#', "%23").replace('<', "%3C").replace('>', "%3E"))
 }
 
@@ -403,6 +394,16 @@ fn amount(leg: &Leg) -> String {
 }
 
 /// Cents for bigger amounts; four decimals under $10, where cents would hide the cost.
+/// A signed amount: "+$0.0046" or "−$0.0172".
+fn plus_usd(x: f64) -> String {
+    if x > 0.0 { format!("+{}", usd(x)) } else { usd(x) }
+}
+
+/// A signed percentage: "+1.66%" or "−0.86%".
+fn pct(x: f64) -> String {
+    format!("{}{:.2}%", if x > 0.0 { "+" } else if x < 0.0 { "−" } else { "" }, x.abs())
+}
+
 fn usd(x: f64) -> String {
     let digits = if x.abs() >= 10.0 { 2 } else { 4 };
     let sign = if x < 0.0 { "−" } else { "" };
@@ -425,18 +426,18 @@ fn esc(s: &str) -> String {
 
 /// Two columns on wide screens (the check on the left, the receipt on the right); on a
 /// phone it stacks: check, status, receipt, then the steps and the explanation.
-fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str, meta: &str) -> String {
+fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str) -> String {
     format!(
         r#"<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Slipcheck — what did that swap really cost you?</title>
 <meta name=description content="Paste a Solana swap and get a receipt: what you gave, what you got, and what it cost versus the market price just before it.">
 <link rel=preconnect href="https://fonts.googleapis.com"><link rel=preconnect href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Rethink+Sans:wght@400;500;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel=stylesheet>
-{meta}<link rel=icon href="{icon}"><style>{CSS}</style><script>{THEME_JS}</script></head><body><main>
+<link rel=icon href="{icon}"><style>{CSS}</style><script>{THEME_JS}</script></head><body><main>
 <div class=check>
 <header><div class=top><h1><a class=home href="/">{logo}<span class=word>slipcheck<span class=cursor>_</span></span></a></h1><button class=theme type=button onclick="flipTheme()" aria-label="Switch between light and dark">◐</button></div><p>What did that swap really cost you?</p></header>
 <form method=get action="/" onsubmit="return busy(this.sig.value)"><input name=sig value="{value}" placeholder="Paste a swap's transaction signature" autocomplete=off spellcheck=false aria-label="Transaction signature"><button>Check</button></form>
-<p class=try>No signature? <a href="/r/{EXAMPLE_SIG}" onclick="busy(1)">Review a $2 SOL → USDC Phantom swap</a></p>
+<p class=try>No signature? <a href="/?sig={EXAMPLE_SIG}" onclick="busy(1)">Review a $2 SOL → USDC Phantom swap</a></p>
 {status}
 </div>
 <div class=slip>{receipt}</div>
@@ -479,7 +480,7 @@ main{max-width:460px;margin:0 auto;padding:32px 16px 48px;display:grid;gap:0 48p
 .steps li span:first-child{flex:1;color:var(--strong)}
 .explain{margin:16px 0;font-size:14px}
 .explain summary{cursor:pointer;color:var(--strong);font-weight:500;margin-bottom:8px}
-.explain p{margin:0}
+.explain p{margin:0 0 10px}
 .explain b{color:var(--strong);font-weight:500}
 header h1{margin:0;color:var(--strong);font-size:32px;font-weight:700;display:flex;align-items:center;gap:10px}
 .logo{width:34px;height:34px;color:var(--acc)}
@@ -520,7 +521,7 @@ hr{border:0;border-top:1px solid var(--ink);margin:9px 0}
 hr.dash{border-top:1px dashed var(--dim)}
 .big{font-size:20px;font-weight:600;margin:2px 0 4px}
 .stamp{margin:26px auto 0;width:max-content;padding:6px 14px;border:2px solid var(--noise);color:var(--noise);font-weight:600;letter-spacing:.05em;transform:rotate(-3deg)}
-.stamp.cost{border-color:var(--better);color:var(--better)}
+.stamp.cost{border-color:var(--cost);color:var(--cost)}
 .stamp.better{border-color:var(--better);color:var(--better)}
 footer{margin-top:24px;font-size:12px;text-align:center}
 footer a{color:inherit}
