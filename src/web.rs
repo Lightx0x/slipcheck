@@ -248,6 +248,7 @@ fn explain(outcome: &Outcome) -> String {
     format!("<details class=explain open><summary>How this was worked out</summary><p>{p}</p></details>")
 }
 
+
 fn pill(colour: &str, text: &str) -> String {
     format!(r#"<p class="pill {colour}"><span class=dot></span>{text}</p>"#)
 }
@@ -328,7 +329,7 @@ fn market(c: &Card, m: &Market) -> String {
         Verdict::Better => ("better", "BETTER THAN MARKET"),
         Verdict::WithinNoise => ("noise", "WITHIN MARKET MOVEMENT"),
     };
-    h + &format!(r#"<div class="stamp {class}">{stamp}</div>"#)
+    h + &format!(r#"<div class="stamp {class}">{stamp}</div><p class="note credit">Price data by <a href="https://www.coingecko.com" rel=noopener target=_blank>CoinGecko</a></p>"#)
 }
 
 fn fees(s: &tx::Swap, sol_usd: Option<f64>) -> String {
@@ -429,7 +430,7 @@ fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str, 
 </div>
 <div class=slip>{receipt}</div>
 <div class=more>{steps}{explain}</div>
-<footer>Price data by <a href="https://www.coingecko.com" rel=noopener target=_blank>CoinGecko</a> · amounts read from Solana · nothing to sign, read-only</footer>
+<footer>Amounts read from Solana · nothing to sign, read-only</footer>
 </main></body></html>"#,
         value = esc(input),
         logo = mark("logo"),
@@ -444,9 +445,9 @@ function flipTheme(){var d=document.documentElement,dark=d.dataset.theme?d.datas
 d.dataset.theme=dark?'light':'dark';try{localStorage.setItem('theme',d.dataset.theme)}catch(e){}}";
 
 const CSS: &str = r#"
-:root{--knock:var(--bg);--bg:#f5f5f5;--text:#737373;--strong:#171717;--line:#e5e7eb;--btn-bg:#171717;--btn-fg:#fafafa;--paper:#fbf8f1;--ink:#2b2a27;--dim:#8b877d;--cost:#b3261e;--better:#1f7a4d;--noise:#6b6b6b;--amber:#b7791f}
-@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#171717;--text:#a1a1a1;--strong:#fafafa;--line:#374151;--btn-bg:#fafafa;--btn-fg:#171717}}
-:root[data-theme=dark]{--bg:#171717;--text:#a1a1a1;--strong:#fafafa;--line:#374151;--btn-bg:#fafafa;--btn-fg:#171717}
+:root{--knock:var(--bg);--bg:#f5f5f5;--text:#737373;--strong:#171717;--line:#e5e7eb;--btn-bg:#171717;--btn-fg:#fafafa;--paper:#fbf8f1;--ink:#2b2a27;--dim:#8b877d;--cost:#b3261e;--better:#1f7a4d;--noise:#6b6b6b;--amber:#b7791f;--acc:#9945ff;--acc-text:#7c2fe0}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#171717;--text:#a1a1a1;--strong:#fafafa;--line:#374151;--btn-bg:#fafafa;--btn-fg:#171717;--acc-text:#a65cff}}
+:root[data-theme=dark]{--bg:#171717;--text:#a1a1a1;--strong:#fafafa;--line:#374151;--btn-bg:#fafafa;--btn-fg:#171717;--acc-text:#a65cff}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 "Rethink Sans",system-ui,sans-serif}
 main{max-width:460px;margin:0 auto;padding:32px 16px 48px;display:grid;gap:0 48px;grid-template-areas:"check" "slip" "more" "foot"}
@@ -462,10 +463,10 @@ main{max-width:460px;margin:0 auto;padding:32px 16px 48px;display:grid;gap:0 48p
 .explain p{margin:0}
 .explain b{color:var(--strong);font-weight:500}
 header h1{margin:0;color:var(--strong);font-size:32px;font-weight:700;display:flex;align-items:center;gap:10px}
-.logo{width:34px;height:34px}
+.logo{width:34px;height:34px;color:var(--acc)}
 .home{display:flex;align-items:center;gap:10px;color:inherit;text-decoration:none}
 .try{margin:-4px 0 16px;font-size:13px}
-.try a{color:var(--strong)}
+.try a{color:var(--acc-text)}
 .top{display:flex;align-items:center;justify-content:space-between}
 .theme{padding:6px 10px;border:1px solid var(--line);background:transparent;color:var(--strong);font-size:16px;line-height:1}
 .paper-mark{display:block;width:22px;height:22px;margin:0 auto 6px;--knock:var(--paper)}
@@ -473,6 +474,8 @@ header p{margin:4px 0 24px}
 form{display:flex;gap:8px;margin-bottom:16px}
 input{flex:1;min-width:0;padding:11px 16px;border:1px solid var(--line);border-radius:9999px;background:transparent;color:var(--strong);font:inherit;font-size:14px}
 button{padding:11px 20px;border:0;border-radius:9999px;background:var(--btn-bg);color:var(--btn-fg);font:inherit;font-size:14px;font-weight:500;cursor:pointer}
+form button{background:var(--acc);color:#fff}
+input:focus{outline:2px solid var(--acc);outline-offset:1px}
 .pill{display:inline-flex;align-items:center;gap:8px;margin:0 0 16px;padding:6px 12px;border:1px solid var(--line);border-radius:9999px;font-size:14px;color:var(--strong)}
 .pill .dim{color:var(--text)}
 .dot{width:8px;height:8px;border-radius:50%;background:currentColor}
@@ -487,11 +490,12 @@ button{padding:11px 20px;border:0;border-radius:9999px;background:var(--btn-bg);
 .paper a{color:var(--ink)}
 .dim,.note{color:var(--dim)}
 .note{margin:4px 0;font-size:11px}
+.credit{margin-top:20px;text-align:center}
 @media (max-width:480px){.paper{font-size:12px;padding:18px 14px 36px}}
 hr{border:0;border-top:1px solid var(--ink);margin:9px 0}
 hr.dash{border-top:1px dashed var(--dim)}
 .big{font-size:20px;font-weight:600;margin:2px 0 4px}
-.stamp{margin:16px auto 0;width:max-content;padding:6px 14px;border:2px solid var(--noise);color:var(--noise);font-weight:600;letter-spacing:.05em;transform:rotate(-3deg)}
+.stamp{margin:26px auto 0;width:max-content;padding:6px 14px;border:2px solid var(--noise);color:var(--noise);font-weight:600;letter-spacing:.05em;transform:rotate(-3deg)}
 .stamp.cost{border-color:var(--better);color:var(--better)}
 .stamp.better{border-color:var(--better);color:var(--better)}
 footer{margin-top:24px;font-size:12px;text-align:center}
@@ -540,4 +544,5 @@ mod tests {
         assert_eq!(esc(r#"<b>"x"&'"#), "&lt;b&gt;&quot;x&quot;&amp;&#39;");
     }
 }
+
 
