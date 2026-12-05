@@ -4,8 +4,8 @@ use crate::check::{self, Card, Market, Outcome};
 use crate::price::{self, CoinGecko, Step};
 use crate::receipt::Verdict;
 use crate::tx::{self, Leg};
-use axum::extract::{Query, State};
-use axum::response::Html;
+use axum::extract::{Path, Query, State};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::{routing::get, Router};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,7 @@ pub struct Done {
     colour: &'static str,
     label: &'static str,
     first_took: f64,
+    meta: String,
     receipt: String,
     explain: String,
 }
@@ -39,28 +40,45 @@ pub struct Params {
     sig: Option<String>,
 }
 
+/// A real swap anyone can try with one click: the $2 SOL -> USDC Phantom swap behind the
+/// demo story (0.86% measured vs Phantom's stated 0.85% fee).
+const EXAMPLE_SIG: &str = "2vFnooFRaNm9bZa3iNuyuMcc7BNfXXMu752RiL2BwsYtEuPh7hvmJhf8i2c7YenTTtwQCgRLatcetk6PL8S1A6gr";
+
 pub fn router(app: Arc<App>) -> Router {
-    Router::new().route("/", get(page)).with_state(app)
+    Router::new().route("/", get(home)).route("/r/{sig}", get(shared)).with_state(app)
 }
 
-async fn page(State(app): State<Arc<App>>, Query(p): Query<Params>) -> Html<String> {
+/// The form submits to `/?sig=...`; a signature then moves to its own shareable address.
+async fn home(State(app): State<Arc<App>>, Query(p): Query<Params>) -> Response {
     let input = p.sig.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let (status, steps, receipt, explain) = match &input {
-        None => (String::new(), String::new(), empty_receipt(), String::new()),
+    match &input {
+        Some(s) if matches!(kind(s), Kind::Signature) => Redirect::to(&format!("/r/{s}")).into_response(),
+        _ => page(&app, input).await.into_response(),
+    }
+}
+
+/// `/r/<signature>`: the receipt's own address, to share or bookmark.
+async fn shared(State(app): State<Arc<App>>, Path(sig): Path<String>) -> Html<String> {
+    page(&app, Some(sig)).await
+}
+
+async fn page(app: &App, input: Option<String>) -> Html<String> {
+    let (status, steps, receipt, explain, meta) = match &input {
+        None => (String::new(), String::new(), empty_receipt(), String::new(), String::new()),
         Some(s) => match kind(s) {
             Kind::Signature => {
                 let cached = app.done.lock().unwrap().get(s).cloned();
                 match cached {
                     Some(d) => {
                         let text = format!("{} · 0.0s <span class=dim>(first check took {:.1}s)</span>", d.label, d.first_took);
-                        (pill(d.colour, &text), steps_cached(), d.receipt, d.explain)
+                        (pill(d.colour, &text), steps_cached(), d.receipt, d.explain, d.meta)
                     }
                     None => {
                         let started = std::time::Instant::now();
                         let outcome = scrub(check::check(&app.http, &app.cg, &app.rpc_url, s).await, &app.secrets);
                         let took = started.elapsed();
                         let (colour, label) = status(&outcome);
-                        let d = Done { colour, label, first_took: took.as_secs_f64(), receipt: render(&outcome), explain: explain(&outcome) };
+                        let d = Done { colour, label, first_took: took.as_secs_f64(), receipt: render(&outcome), explain: explain(&outcome), meta: meta(&outcome) };
                         if is_final(&outcome) {
                             let mut done = app.done.lock().unwrap();
                             if done.len() >= MAX_DONE {
@@ -69,15 +87,36 @@ async fn page(State(app): State<Arc<App>>, Query(p): Query<Params>) -> Html<Stri
                             done.insert(s.clone(), d.clone());
                         }
                         let text = if colour == "red" { label.to_string() } else { format!("{label} · {:.1}s", took.as_secs_f64()) };
-                        (pill(colour, &text), steps(&outcome, took), d.receipt, d.explain)
+                        (pill(colour, &text), steps(&outcome, took), d.receipt, d.explain, d.meta)
                     }
                 }
             }
-            Kind::Address => (pill("amber", "Wallet mode is coming: paste one swap's signature for now"), String::new(), empty_receipt(), String::new()),
-            Kind::Neither => (pill("red", "That isn't a Solana transaction signature"), String::new(), empty_receipt(), String::new()),
+            Kind::Address => (pill("amber", "Wallet mode is coming: paste one swap's signature for now"), String::new(), empty_receipt(), String::new(), String::new()),
+            Kind::Neither => (pill("red", "That isn't a Solana transaction signature"), String::new(), empty_receipt(), String::new(), String::new()),
         },
     };
-    Html(layout(input.as_deref().unwrap_or(""), &status, &steps, &receipt, &explain))
+    Html(layout(input.as_deref().unwrap_or(""), &status, &steps, &receipt, &explain, &meta))
+}
+
+/// Link-preview text for a shared receipt (X, Discord, chat apps): the verdict as the title,
+/// the amounts as the summary. Empty for anything that isn't a priced swap.
+fn meta(o: &Outcome) -> String {
+    let Outcome::Swap(c) = o else { return String::new() };
+    let Ok(m) = &c.market else { return String::new() };
+    let r = &m.receipt;
+    let title = match r.verdict {
+        Verdict::Cost => format!("This swap cost {} ({:.2}%) versus the market", usd(r.cost_usd), r.cost_pct),
+        Verdict::Better => format!("This swap beat the market by {} ({:.2}%)", usd(-r.cost_usd), -r.cost_pct),
+        Verdict::WithinNoise => "This swap was within normal market movement".to_string(),
+    };
+    let desc = format!(
+        "{} {} → {} {}, checked against the market price just before the swap. Prices: CoinGecko · amounts: Solana.",
+        amount(&c.swap.gave), c.gave_symbol, amount(&c.swap.got), c.got_symbol
+    );
+    let (title, desc) = (esc(&format!("{title} · Slipcheck")), esc(&desc));
+    format!(
+        r#"<meta property=og:title content="{title}"><meta property=og:description content="{desc}"><meta name=twitter:card content=summary><meta name=twitter:title content="{title}"><meta name=twitter:description content="{desc}">"#
+    )
 }
 
 /// Safety net: errors shown to people never contain the RPC URL or a key, even if some
@@ -374,17 +413,18 @@ fn esc(s: &str) -> String {
 
 /// Two columns on wide screens (the check on the left, the receipt on the right); on a
 /// phone it stacks: check, status, receipt, then the steps and the explanation.
-fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str) -> String {
+fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str, meta: &str) -> String {
     format!(
         r#"<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Slipcheck — what did that swap really cost you?</title>
 <meta name=description content="Paste a Solana swap and get a receipt: what you gave, what you got, and what it cost versus the market price just before it.">
 <link rel=preconnect href="https://fonts.googleapis.com"><link rel=preconnect href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Rethink+Sans:wght@400;500;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel=stylesheet>
-<link rel=icon href="{icon}"><style>{CSS}</style><script>{THEME_JS}</script></head><body><main>
+{meta}<link rel=icon href="{icon}"><style>{CSS}</style><script>{THEME_JS}</script></head><body><main>
 <div class=check>
 <header><div class=top><h1><a class=home href="/">{logo}Slipcheck</a></h1><button class=theme type=button onclick="flipTheme()" aria-label="Switch between light and dark">◐</button></div><p>What did that swap really cost you?</p></header>
 <form method=get action="/"><input name=sig value="{value}" placeholder="Paste a swap's transaction signature" autocomplete=off spellcheck=false aria-label="Transaction signature"><button>Check</button></form>
+<p class=try>No signature? <a href="/r/{EXAMPLE_SIG}">Review a $2 SOL → USDC Phantom swap</a></p>
 {status}
 </div>
 <div class=slip>{receipt}</div>
@@ -424,6 +464,8 @@ main{max-width:460px;margin:0 auto;padding:32px 16px 48px;display:grid;gap:0 48p
 header h1{margin:0;color:var(--strong);font-size:32px;font-weight:700;display:flex;align-items:center;gap:10px}
 .logo{width:34px;height:34px}
 .home{display:flex;align-items:center;gap:10px;color:inherit;text-decoration:none}
+.try{margin:-4px 0 16px;font-size:13px}
+.try a{color:var(--strong)}
 .top{display:flex;align-items:center;justify-content:space-between}
 .theme{padding:6px 10px;border:1px solid var(--line);background:transparent;color:var(--strong);font-size:16px;line-height:1}
 .paper-mark{display:block;width:22px;height:22px;margin:0 auto 6px;--knock:var(--paper)}
