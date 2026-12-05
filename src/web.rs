@@ -7,13 +7,27 @@ use crate::tx::{self, Leg};
 use axum::extract::{Query, State};
 use axum::response::Html;
 use axum::{routing::get, Router};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 pub struct App {
     pub http: reqwest::Client,
     pub cg: CoinGecko,
     pub rpc_url: String,
+    /// Finished pages by signature. A finalized transaction never changes, so a receipt
+    /// (or a "not a swap") is final too; repeat checks and shared links are instant.
+    pub done: Mutex<HashMap<String, Done>>,
 }
+
+#[derive(Clone)]
+pub struct Done {
+    status: String,
+    receipt: String,
+    explain: String,
+}
+
+/// Enough for a demo and a launch; the map is cleared when full (it refills with use).
+const MAX_DONE: usize = 5_000;
 
 #[derive(serde::Deserialize)]
 pub struct Params {
@@ -26,19 +40,40 @@ pub fn router(app: Arc<App>) -> Router {
 
 async fn page(State(app): State<Arc<App>>, Query(p): Query<Params>) -> Html<String> {
     let input = p.sig.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let (status, body) = match &input {
-        None => (String::new(), empty_receipt()),
+    let (status, steps, receipt, explain) = match &input {
+        None => (String::new(), String::new(), empty_receipt(), String::new()),
         Some(s) => match kind(s) {
             Kind::Signature => {
-                let started = std::time::Instant::now();
-                let outcome = check::check(&app.http, &app.cg, &app.rpc_url, s).await;
-                (status(&outcome, started.elapsed()), render(&outcome))
+                let cached = app.done.lock().unwrap().get(s).cloned();
+                match cached {
+                    Some(d) => (d.status, steps_cached(), d.receipt, d.explain),
+                    None => {
+                        let started = std::time::Instant::now();
+                        let outcome = check::check(&app.http, &app.cg, &app.rpc_url, s).await;
+                        let took = started.elapsed();
+                        let d = Done { status: status(&outcome, took), receipt: render(&outcome), explain: explain(&outcome) };
+                        if is_final(&outcome) {
+                            let mut done = app.done.lock().unwrap();
+                            if done.len() >= MAX_DONE {
+                                done.clear();
+                            }
+                            done.insert(s.clone(), d.clone());
+                        }
+                        (d.status, steps(&outcome, took), d.receipt, d.explain)
+                    }
+                }
             }
-            Kind::Address => (pill("amber", "Wallet mode is coming: paste one swap's signature for now"), String::new()),
-            Kind::Neither => (pill("red", "That doesn't look like a Solana transaction signature"), String::new()),
+            Kind::Address => (pill("amber", "Wallet mode is coming: paste one swap's signature for now"), String::new(), String::new(), String::new()),
+            Kind::Neither => (pill("red", "That isn't a Solana transaction signature"), String::new(), String::new(), String::new()),
         },
     };
-    Html(layout(input.as_deref().unwrap_or(""), &status, &body))
+    Html(layout(input.as_deref().unwrap_or(""), &status, &steps, &receipt, &explain))
+}
+
+/// Only results that can't change are kept: a priced receipt, or "not a swap". A missing
+/// price may just be CoinGecko not having the last minutes yet, so it's checked again.
+fn is_final(o: &Outcome) -> bool {
+    matches!(o, Outcome::Swap(Card { market: Ok(_), .. }) | Outcome::NotSwap(_))
 }
 
 enum Kind {
@@ -47,27 +82,105 @@ enum Kind {
     Neither,
 }
 
-/// Signatures are 64 bytes and addresses 32, written in base58 (no 0, O, I or l).
+/// Signatures are exactly 64 bytes and addresses 32, written in base58.
 fn kind(s: &str) -> Kind {
-    let base58 = s.chars().all(|c| c.is_ascii_alphanumeric() && !"0OIl".contains(c));
-    match (base58, s.len()) {
-        (true, 80..=90) => Kind::Signature,
-        (true, 32..=44) => Kind::Address,
+    match base58_len(s) {
+        Some(64) => Kind::Signature,
+        Some(32) => Kind::Address,
         _ => Kind::Neither,
     }
+}
+
+/// Decoded length of a base58 string, or None if it isn't base58. Each leading '1' is a
+/// zero byte; the rest is one big number, rebuilt byte by byte.
+fn base58_len(s: &str) -> Option<usize> {
+    const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    if s.is_empty() || s.len() > 100 {
+        return None;
+    }
+    let mut bytes: Vec<u8> = Vec::new(); // little-endian
+    for c in s.bytes() {
+        let mut carry = ALPHABET.iter().position(|&a| a == c)? as u32;
+        for b in bytes.iter_mut() {
+            carry += *b as u32 * 58;
+            *b = carry as u8;
+            carry >>= 8;
+        }
+        while carry > 0 {
+            bytes.push(carry as u8);
+            carry >>= 8;
+        }
+    }
+    Some(bytes.len() + s.bytes().take_while(|&c| c == b'1').count())
 }
 
 fn status(outcome: &Outcome, took: std::time::Duration) -> String {
     let secs = format!("{:.1}s", took.as_secs_f64());
     match outcome {
-        Outcome::Swap(Card { market: Ok(_), tx_time, price_time, .. }) => pill(
-            "green",
-            &format!("Receipt printed · {secs} <span class=dim>(transaction {:.1}s · prices {:.1}s)</span>", tx_time.as_secs_f64(), price_time.as_secs_f64()),
-        ),
+        Outcome::Swap(Card { market: Ok(_), .. }) => pill("green", &format!("Receipt printed · {secs}")),
         Outcome::Swap(_) => pill("amber", &format!("No recent market price · {secs}")),
         Outcome::NotSwap(_) => pill("amber", &format!("Not a swap · {secs}")),
         Outcome::Error(_) => pill("red", "Couldn't read that transaction"),
     }
+}
+
+/// The check, step by step, with how long each step took.
+fn steps(outcome: &Outcome, took: std::time::Duration) -> String {
+    let s = |d: std::time::Duration| format!("{:.1}s", d.as_secs_f64());
+    let items: Vec<(bool, &str, String)> = match outcome {
+        Outcome::Swap(c) => vec![
+            (true, "Read the transaction from Solana", s(c.tx_time)),
+            (c.market.is_ok(), "Found the market price just before it", s(c.price_time)),
+            (c.market.is_ok(), "Worked out the cost", String::new()),
+        ],
+        Outcome::NotSwap(_) => vec![(true, "Read the transaction from Solana", s(took)), (false, "Not a simple swap, so nothing to price", String::new())],
+        Outcome::Error(_) => vec![(false, "Couldn't read the transaction", s(took))],
+    };
+    let li: String = items
+        .iter()
+        .map(|(ok, text, time)| format!(r#"<li class="{}"><span>{text}</span><span class=dim>{time}</span></li>"#, if *ok { "ok" } else { "no" }))
+        .collect();
+    format!("<ol class=steps>{li}</ol>")
+}
+
+fn steps_cached() -> String {
+    r#"<ol class=steps><li class=ok><span>Checked before: served instantly</span><span class=dim>0.0s</span></li></ol>"#.to_string()
+}
+
+/// The receipt's maths in plain words, with its own numbers.
+fn explain(outcome: &Outcome) -> String {
+    let Outcome::Swap(c) = outcome else { return String::new() };
+    let Ok(m) = &c.market else { return String::new() };
+    let r = &m.receipt;
+    let (gave, got) = (format!("{} {}", amount(&c.swap.gave), esc(&c.gave_symbol)), format!("{} {}", amount(&c.swap.got), esc(&c.got_symbol)));
+    let mut p = if m.lines.len() == 1 {
+        // One shared pool: explain in the tokens themselves.
+        let market_got = c.swap.got.ui() * r.gave_usd / r.got_usd;
+        let gap = market_got - c.swap.got.ui();
+        format!(
+            "You gave <b>{gave}</b>. At the market rate just before your swap ({}), that was worth <b>{} {sym}</b>. You got <b>{got}</b>. The difference, {} {sym}, is <b>{:.2}%</b> of what it was worth.",
+            esc(&m.lines[0]),
+            check::sig(market_got),
+            check::sig(gap.abs()),
+            r.cost_pct.abs(),
+            sym = esc(&c.got_symbol)
+        )
+    } else {
+        format!(
+            "You gave <b>{gave}</b>, worth <b>{}</b> at the market price just before your swap. You got <b>{got}</b>, worth <b>{}</b>. The difference, {}, is <b>{:.2}%</b> of what you gave.",
+            usd(r.gave_usd),
+            usd(r.got_usd),
+            usd(r.cost_usd.abs()),
+            r.cost_pct.abs()
+        )
+    };
+    p += &match r.verdict {
+        Verdict::Cost => format!(" In the 15 seconds before, the price only wobbled {:.2}%, so this gap is a real cost, not market movement.", r.band_pct),
+        Verdict::Better => format!(" You got more than the market rate, by more than the price wobbled in the 15 seconds before ({:.2}%).", r.band_pct),
+        Verdict::WithinNoise => format!(" But in the 15 seconds before, the price wobbled {:.2}%, more than this gap, so it can't be called a cost or a gain.", r.band_pct),
+    };
+    p += " The network fee is separate: it's paid to Solana, not lost in the swap.";
+    format!("<details class=explain open><summary>How this was worked out</summary><p>{p}</p></details>")
 }
 
 fn pill(colour: &str, text: &str) -> String {
@@ -177,7 +290,25 @@ fn empty_receipt() -> String {
 }
 
 fn paper(inner: &str) -> String {
-    format!(r#"<section class=paper><h2>S L I P C H E C K</h2>{inner}<p class=foot>Prices: CoinGecko on-chain data · Amounts: read from Solana<br>Nothing to sign · read-only</p></section>"#)
+    format!(r#"<section class=paper>{}<h2>S L I P C H E C K</h2>{inner}</section>"#, mark("paper-mark"))
+}
+
+/// The logo: a torn-off receipt with a tick (design B, chosen 5 Dec). The receipt takes the
+/// text colour; the tick is cut out in the background colour (`--knock`).
+const MARK_PATH: &str = "M14 6 H50 V52 L44 58 L38 52 L32 58 L26 52 L20 58 L14 52 V6 Z";
+
+fn mark(class: &str) -> String {
+    format!(
+        r#"<svg class={class} viewBox="0 0 64 64" aria-hidden=true><path d="{MARK_PATH}" fill="currentColor"/><path d="M22 30 L29 37 L43 21" fill="none" stroke="var(--knock)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+    )
+}
+
+/// The same mark as the browser-tab icon, dark on light tabs and light on dark ones.
+fn favicon() -> String {
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><style>.p{{fill:#171717}}.q{{stroke:#fff}}@media(prefers-color-scheme:dark){{.p{{fill:#fafafa}}.q{{stroke:#171717}}}}</style><path class='p' d='{MARK_PATH}'/><path class='q' d='M22 30 L29 37 L43 21' fill='none' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'/></svg>"
+    );
+    format!("data:image/svg+xml,{}", svg.replace('#', "%23").replace('<', "%3C").replace('>', "%3E"))
 }
 
 /// Exact token amount from raw units: 2040210 with 6 decimals -> "2.04021".
@@ -209,30 +340,60 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
-fn layout(input: &str, status: &str, body: &str) -> String {
+/// Two columns on wide screens (the check on the left, the receipt on the right); on a
+/// phone it stacks: check, status, receipt, then the steps and the explanation.
+fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str) -> String {
     format!(
         r#"<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Slipcheck — what did that swap really cost you?</title>
 <meta name=description content="Paste a Solana swap and get a receipt: what you gave, what you got, and what it cost versus the market price just before it.">
 <link rel=preconnect href="https://fonts.googleapis.com"><link rel=preconnect href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Rethink+Sans:wght@400;500;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel=stylesheet>
-<style>{CSS}</style></head><body><main>
-<header><h1>Slipcheck</h1><p>What did that swap really cost you?</p></header>
+<link rel=icon href="{icon}"><style>{CSS}</style><script>{THEME_JS}</script></head><body><main>
+<div class=check>
+<header><div class=top><h1>{logo}Slipcheck</h1><button class=theme type=button onclick="flipTheme()" aria-label="Switch between light and dark">◐</button></div><p>What did that swap really cost you?</p></header>
 <form method=get action="/"><input name=sig value="{value}" placeholder="Paste a swap's transaction signature" autocomplete=off spellcheck=false aria-label="Transaction signature"><button>Check</button></form>
-{status}{body}
-<footer>Price data by <a href="https://www.coingecko.com" rel=noopener target=_blank>CoinGecko</a> · amounts read from Solana · nothing to sign</footer>
+{status}
+</div>
+<div class=slip>{receipt}</div>
+<div class=more>{steps}{explain}</div>
+<footer>Price data by <a href="https://www.coingecko.com" rel=noopener target=_blank>CoinGecko</a> · amounts read from Solana · nothing to sign, read-only</footer>
 </main></body></html>"#,
-        value = esc(input)
+        value = esc(input),
+        logo = mark("logo"),
+        icon = favicon()
     )
 }
 
+/// Light or dark: follows the device until the toggle is used, then remembers the choice in
+/// this browser. Runs before the page paints, so there's no flash of the wrong theme.
+const THEME_JS: &str = "try{var t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}\
+function flipTheme(){var d=document.documentElement,dark=d.dataset.theme?d.dataset.theme==='dark':matchMedia('(prefers-color-scheme: dark)').matches;\
+d.dataset.theme=dark?'light':'dark';try{localStorage.setItem('theme',d.dataset.theme)}catch(e){}}";
+
 const CSS: &str = r#"
-:root{--bg:#f5f5f5;--text:#737373;--strong:#171717;--line:#e5e7eb;--btn-bg:#171717;--btn-fg:#fafafa;--paper:#fbf8f1;--ink:#2b2a27;--dim:#8b877d;--cost:#b3261e;--better:#1f7a4d;--noise:#6b6b6b;--amber:#b7791f}
-@media (prefers-color-scheme:dark){:root{--bg:#171717;--text:#a1a1a1;--strong:#fafafa;--line:#374151;--btn-bg:#fafafa;--btn-fg:#171717}}
+:root{--knock:var(--bg);--bg:#f5f5f5;--text:#737373;--strong:#171717;--line:#e5e7eb;--btn-bg:#171717;--btn-fg:#fafafa;--paper:#fbf8f1;--ink:#2b2a27;--dim:#8b877d;--cost:#b3261e;--better:#1f7a4d;--noise:#6b6b6b;--amber:#b7791f}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#171717;--text:#a1a1a1;--strong:#fafafa;--line:#374151;--btn-bg:#fafafa;--btn-fg:#171717}}
+:root[data-theme=dark]{--bg:#171717;--text:#a1a1a1;--strong:#fafafa;--line:#374151;--btn-bg:#fafafa;--btn-fg:#171717}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 "Rethink Sans",system-ui,sans-serif}
-main{max-width:460px;margin:0 auto;padding:32px 16px 48px}
-header h1{margin:0;color:var(--strong);font-size:32px;font-weight:700}
+main{max-width:460px;margin:0 auto;padding:32px 16px 48px;display:grid;gap:0 48px;grid-template-areas:"check" "slip" "more" "foot"}
+.check{grid-area:check}.slip{grid-area:slip}.more{grid-area:more}footer{grid-area:foot}
+@media (min-width:900px){main{max-width:960px;padding-top:64px;grid-template-columns:1fr 440px;grid-template-rows:auto 1fr auto;grid-template-areas:"check slip" "more slip" "foot foot";align-items:start}}
+.steps{list-style:none;margin:16px 0;padding:0;font-size:14px}
+.steps li{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--line)}
+.steps li::before{content:"✓";color:#1f9d55;margin-right:8px}
+.steps li.no::before{content:"–";color:var(--text)}
+.steps li span:first-child{flex:1;color:var(--strong)}
+.explain{margin:16px 0;font-size:14px}
+.explain summary{cursor:pointer;color:var(--strong);font-weight:500;margin-bottom:8px}
+.explain p{margin:0}
+.explain b{color:var(--strong);font-weight:500}
+header h1{margin:0;color:var(--strong);font-size:32px;font-weight:700;display:flex;align-items:center;gap:10px}
+.logo{width:34px;height:34px}
+.top{display:flex;align-items:center;justify-content:space-between}
+.theme{padding:6px 10px;border:1px solid var(--line);background:transparent;color:var(--strong);font-size:16px;line-height:1}
+.paper-mark{display:block;width:28px;height:28px;margin:0 auto 8px;--knock:var(--paper)}
 header p{margin:4px 0 24px}
 form{display:flex;gap:8px;margin-bottom:16px}
 input{flex:1;min-width:0;padding:11px 16px;border:1px solid var(--line);border-radius:9999px;background:transparent;color:var(--strong);font:inherit;font-size:14px}
@@ -255,7 +416,6 @@ hr.dash{border-top:1px dashed var(--dim)}
 .stamp{margin:20px auto 4px;width:max-content;padding:6px 14px;border:2px solid var(--noise);color:var(--noise);font-weight:600;letter-spacing:.05em;transform:rotate(-3deg)}
 .stamp.cost{border-color:var(--cost);color:var(--cost)}
 .stamp.better{border-color:var(--better);color:var(--better)}
-.foot{margin:20px 0 0;text-align:center;font-size:11px;color:var(--dim)}
 footer{margin-top:24px;font-size:12px;text-align:center}
 footer a{color:inherit}
 "#;
@@ -277,6 +437,10 @@ mod tests {
         assert!(matches!(kind("4coMqRdeNsj3VcUnSrVGS925MWRY1N756c1MLQ7j2ptuFWXGPUCysBeyyxgBZmu92QikprCDjkaEeg6gHEBnnWGo"), Kind::Signature));
         assert!(matches!(kind("3bR2tK5YcWcEMLDQqTVwiVQVPvKvMCGjMuRdje22MT1X"), Kind::Address));
         assert!(matches!(kind("<script>"), Kind::Neither));
+        // Right characters, wrong length: eight characters short of a real signature. (One
+        // character short can still decode to 64 bytes; the RPC then reports "not found".)
+        assert!(matches!(kind("4coMqRdeNsj3VcUnSrVGS925MWRY1N756c1MLQ7j2ptuFWXGPUCysBeyyxgBZmu92QikprCDjkaE"), Kind::Neither));
+        assert!(matches!(kind("4coMqRdeNsj3VcUnSrVGS925MWRY1N756c1MLQ7j2ptuFWXGPUCysBeyyxgBZmu92QikprCDjkaEeg6gHEBnnWG"), Kind::Signature));
     }
 
     #[test]

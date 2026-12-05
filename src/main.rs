@@ -15,7 +15,7 @@ async fn main() {
     dotenvy::dotenv().ok();
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| fail(&format!("{k} missing from .env")));
     let http = reqwest::Client::new();
-    let app = Arc::new(web::App { cg: price::CoinGecko::new(http.clone(), env("COINGECKO_API_KEY")), http, rpc_url: env("RPC_URL") });
+    let app = Arc::new(web::App { cg: price::CoinGecko::new(http.clone(), env("COINGECKO_API_KEY")), http, rpc_url: env("RPC_URL"), done: Default::default() });
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
