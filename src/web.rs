@@ -445,11 +445,11 @@ function flipTheme(){var d=document.documentElement,dark=d.dataset.theme?d.datas
 d.dataset.theme=dark?'light':'dark';try{localStorage.setItem('theme',d.dataset.theme)}catch(e){}}";
 
 const CSS: &str = r#"
-:root{--knock:var(--bg);--bg:#f5f5f5;--text:#737373;--strong:#171717;--line:#e5e7eb;--btn-bg:#171717;--btn-fg:#fafafa;--paper:#fbf8f1;--ink:#2b2a27;--dim:#8b877d;--cost:#b3261e;--better:#1f7a4d;--noise:#6b6b6b;--amber:#b7791f;--acc:#9945ff;--acc-text:#7c2fe0}
-@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#171717;--text:#a1a1a1;--strong:#fafafa;--line:#374151;--btn-bg:#fafafa;--btn-fg:#171717;--acc-text:#a65cff}}
-:root[data-theme=dark]{--bg:#171717;--text:#a1a1a1;--strong:#fafafa;--line:#374151;--btn-bg:#fafafa;--btn-fg:#171717;--acc-text:#a65cff}
+:root{--knock:var(--bg);--bg:#f5f5f5;--text:#737373;--strong:#171717;--line:#e5e7eb;--btn-bg:#171717;--btn-fg:#fafafa;--paper:#fbf8f1;--ink:#2b2a27;--dim:#8b877d;--cost:#b3261e;--better:#1f7a4d;--noise:#6b6b6b;--amber:#b7791f;--acc:#9945ff;--acc-text:#7c2fe0;--dots:rgba(0,0,0,.055)}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#171717;--text:#a1a1a1;--strong:#fafafa;--line:#374151;--btn-bg:#fafafa;--btn-fg:#171717;--acc-text:#a65cff;--dots:rgba(255,255,255,.045)}}
+:root[data-theme=dark]{--bg:#171717;--text:#a1a1a1;--strong:#fafafa;--line:#374151;--btn-bg:#fafafa;--btn-fg:#171717;--acc-text:#a65cff;--dots:rgba(255,255,255,.045)}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 "Rethink Sans",system-ui,sans-serif}
+body{margin:0;background:radial-gradient(var(--dots) 1px,transparent 1.5px) 0 0/22px 22px,var(--bg);color:var(--text);font:16px/1.5 "Rethink Sans",system-ui,sans-serif}
 main{max-width:460px;margin:0 auto;padding:32px 16px 48px;display:grid;gap:0 48px;grid-template-areas:"check" "slip" "more" "foot"}
 .check{grid-area:check}.slip{grid-area:slip}.more{grid-area:more}footer{grid-area:foot}
 @media (min-width:900px){main{max-width:960px;padding-top:64px;grid-template-columns:1fr 440px;grid-template-rows:auto 1fr auto;grid-template-areas:"check slip" "more slip" "foot foot";align-items:start}}
@@ -468,15 +468,15 @@ header h1{margin:0;color:var(--strong);font-size:32px;font-weight:700;display:fl
 .try{margin:-4px 0 16px;font-size:13px}
 .try a{color:var(--acc-text)}
 .top{display:flex;align-items:center;justify-content:space-between}
-.theme{padding:6px 10px;border:1px solid var(--line);background:transparent;color:var(--strong);font-size:16px;line-height:1}
+.theme{padding:6px 10px;border:1px solid var(--line);background:var(--bg);color:var(--strong);font-size:16px;line-height:1}
 .paper-mark{display:block;width:22px;height:22px;margin:0 auto 6px;--knock:var(--paper)}
 header p{margin:4px 0 24px}
 form{display:flex;gap:8px;margin-bottom:16px}
-input{flex:1;min-width:0;padding:11px 16px;border:1px solid var(--line);border-radius:9999px;background:transparent;color:var(--strong);font:inherit;font-size:14px}
+input{flex:1;min-width:0;padding:11px 16px;border:1px solid var(--line);border-radius:9999px;background:var(--bg);color:var(--strong);font:inherit;font-size:14px}
 button{padding:11px 20px;border:0;border-radius:9999px;background:var(--btn-bg);color:var(--btn-fg);font:inherit;font-size:14px;font-weight:500;cursor:pointer}
 form button{background:var(--acc);color:#fff}
 input:focus{outline:2px solid var(--acc);outline-offset:1px}
-.pill{display:inline-flex;align-items:center;gap:8px;margin:0 0 16px;padding:6px 12px;border:1px solid var(--line);border-radius:9999px;font-size:14px;color:var(--strong)}
+.pill{display:inline-flex;align-items:center;gap:8px;margin:0 0 16px;padding:6px 12px;border:1px solid var(--line);background:var(--bg);border-radius:9999px;font-size:14px;color:var(--strong)}
 .pill .dim{color:var(--text)}
 .dot{width:8px;height:8px;border-radius:50%;background:currentColor}
 .green .dot{background:#1f9d55}.amber .dot{background:#d69e2e}.red .dot{background:#e53e3e}
