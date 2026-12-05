@@ -14,6 +14,8 @@ pub struct App {
     pub http: reqwest::Client,
     pub cg: CoinGecko,
     pub rpc_url: String,
+    /// Text that must never reach a page: the RPC URL and the API keys.
+    pub secrets: Vec<String>,
     /// Finished pages by signature. A finalized transaction never changes, so a receipt
     /// (or a "not a swap") is final too; repeat checks and shared links are instant.
     pub done: Mutex<HashMap<String, Done>>,
@@ -21,7 +23,10 @@ pub struct App {
 
 #[derive(Clone)]
 pub struct Done {
-    status: String,
+    /// Pill colour and label, without a time: a repeat shows its own time.
+    colour: &'static str,
+    label: &'static str,
+    first_took: f64,
     receipt: String,
     explain: String,
 }
@@ -46,12 +51,16 @@ async fn page(State(app): State<Arc<App>>, Query(p): Query<Params>) -> Html<Stri
             Kind::Signature => {
                 let cached = app.done.lock().unwrap().get(s).cloned();
                 match cached {
-                    Some(d) => (d.status, steps_cached(), d.receipt, d.explain),
+                    Some(d) => {
+                        let text = format!("{} · 0.0s <span class=dim>(first check took {:.1}s)</span>", d.label, d.first_took);
+                        (pill(d.colour, &text), steps_cached(), d.receipt, d.explain)
+                    }
                     None => {
                         let started = std::time::Instant::now();
-                        let outcome = check::check(&app.http, &app.cg, &app.rpc_url, s).await;
+                        let outcome = scrub(check::check(&app.http, &app.cg, &app.rpc_url, s).await, &app.secrets);
                         let took = started.elapsed();
-                        let d = Done { status: status(&outcome, took), receipt: render(&outcome), explain: explain(&outcome) };
+                        let (colour, label) = status(&outcome);
+                        let d = Done { colour, label, first_took: took.as_secs_f64(), receipt: render(&outcome), explain: explain(&outcome) };
                         if is_final(&outcome) {
                             let mut done = app.done.lock().unwrap();
                             if done.len() >= MAX_DONE {
@@ -59,15 +68,32 @@ async fn page(State(app): State<Arc<App>>, Query(p): Query<Params>) -> Html<Stri
                             }
                             done.insert(s.clone(), d.clone());
                         }
-                        (d.status, steps(&outcome, took), d.receipt, d.explain)
+                        let text = if colour == "red" { label.to_string() } else { format!("{label} · {:.1}s", took.as_secs_f64()) };
+                        (pill(colour, &text), steps(&outcome, took), d.receipt, d.explain)
                     }
                 }
             }
-            Kind::Address => (pill("amber", "Wallet mode is coming: paste one swap's signature for now"), String::new(), String::new(), String::new()),
-            Kind::Neither => (pill("red", "That isn't a Solana transaction signature"), String::new(), String::new(), String::new()),
+            Kind::Address => (pill("amber", "Wallet mode is coming: paste one swap's signature for now"), String::new(), empty_receipt(), String::new()),
+            Kind::Neither => (pill("red", "That isn't a Solana transaction signature"), String::new(), empty_receipt(), String::new()),
         },
     };
     Html(layout(input.as_deref().unwrap_or(""), &status, &steps, &receipt, &explain))
+}
+
+/// Safety net: errors shown to people never contain the RPC URL or a key, even if some
+/// library puts them in its error text (the RPC URL carries the provider key; seen 5 Dec).
+fn scrub(o: Outcome, secrets: &[String]) -> Outcome {
+    let clean = |mut s: String| {
+        for secret in secrets.iter().filter(|x| x.len() >= 8) {
+            s = s.replace(secret.as_str(), "[hidden]");
+        }
+        s
+    };
+    match o {
+        Outcome::Error(e) => Outcome::Error(clean(e)),
+        Outcome::NotSwap(e) => Outcome::NotSwap(clean(e)),
+        other => other,
+    }
 }
 
 /// Only results that can't change are kept: a priced receipt, or "not a swap". A missing
@@ -114,13 +140,13 @@ fn base58_len(s: &str) -> Option<usize> {
     Some(bytes.len() + s.bytes().take_while(|&c| c == b'1').count())
 }
 
-fn status(outcome: &Outcome, took: std::time::Duration) -> String {
-    let secs = format!("{:.1}s", took.as_secs_f64());
+/// The status pill's colour and label for an outcome (the time is added by the caller).
+fn status(outcome: &Outcome) -> (&'static str, &'static str) {
     match outcome {
-        Outcome::Swap(Card { market: Ok(_), .. }) => pill("green", &format!("Receipt printed · {secs}")),
-        Outcome::Swap(_) => pill("amber", &format!("No recent market price · {secs}")),
-        Outcome::NotSwap(_) => pill("amber", &format!("Not a swap · {secs}")),
-        Outcome::Error(_) => pill("red", "Couldn't read that transaction"),
+        Outcome::Swap(Card { market: Ok(_), .. }) => ("green", "Receipt printed"),
+        Outcome::Swap(_) => ("amber", "No recent market price"),
+        Outcome::NotSwap(_) => ("amber", "Not a swap"),
+        Outcome::Error(_) => ("red", "Couldn't read that transaction"),
     }
 }
 
@@ -179,7 +205,7 @@ fn explain(outcome: &Outcome) -> String {
         Verdict::Better => format!(" You got more than the market rate, by more than the price wobbled in the 15 seconds before ({:.2}%).", r.band_pct),
         Verdict::WithinNoise => format!(" But in the 15 seconds before, the price wobbled {:.2}%, more than this gap, so it can't be called a cost or a gain.", r.band_pct),
     };
-    p += " The network fee is separate: it's paid to Solana, not lost in the swap.";
+    p += " The network fee is paid to Solana, not lost in the swap.";
     format!("<details class=explain open><summary>How this was worked out</summary><p>{p}</p></details>")
 }
 
@@ -215,7 +241,9 @@ fn receipt(c: &Card) -> String {
     match &c.market {
         Ok(m) => h += &market(c, m),
         Err(e) => {
-            h += &format!(r#"<div class=row><b>NO RECENT MARKET PRICE</b></div><p class=note>{}</p>"#, esc(e));
+            // The detail (pools tried, API replies) is for the log, not for people.
+            eprintln!("price: {e}");
+            h += r#"<div class=row><b>NO RECENT MARKET PRICE</b></div><p class=note>None of these tokens' pools traded close enough to the swap to give a fair market price, so it can't be checked. If the swap is only minutes old, try again shortly.</p>"#;
             h += &fees(s, None);
             h += r#"<div class=stamp>NOT CHECKED</div>"#;
         }
@@ -226,9 +254,10 @@ fn receipt(c: &Card) -> String {
 fn market(c: &Card, m: &Market) -> String {
     let r = &m.receipt;
     let unit = if m.step == Step::Second { "s" } else { "s, minute data" };
-    let mut h = format!(r#"<div class=row><span>MARKET JUST BEFORE ({}{unit})</span></div>"#, m.age.max(1));
-    for line in &m.lines {
-        h += &format!(r#"<div class=row><span>{}</span></div>"#, esc(line));
+    let mut h = String::new();
+    for (i, line) in m.lines.iter().enumerate() {
+        let label = if i == 0 { format!("MARKET {}{unit} BEFORE", m.age.max(1)) } else { String::new() };
+        h += &format!(r#"<div class=row><span>{label}</span><span class=r>{}</span></div>"#, esc(line));
     }
     for (name, address) in &m.pools {
         h += &format!(
@@ -244,14 +273,16 @@ fn market(c: &Card, m: &Market) -> String {
     };
     h += &format!(r#"<div class=row><b>SWAP COST</b></div><div class=big>{headline}</div>"#);
     h += &format!(
-        r#"<div class=row><span>Price wobble before swap</span><span>{:.2}%</span></div><p class=note>Differences under this can't be told apart from normal market movement.</p>"#,
+        r#"<div class=row><span>Price wobble before swap</span><span>{:.2}%</span></div>"#,
         r.band_pct
     );
     h += "<hr class=dash>";
     h += &fees(&c.swap, m.sol_usd);
     if let Some(sol) = m.sol_usd {
         let total = r.cost_usd + c.swap.fee_lamports as f64 / 1e9 * sol;
-        h += &row("TOTAL COST", &format!("{} · {:.2}%", usd(total), total / r.gave_usd * 100.0), "");
+        // Swap gain minus the fee can still leave the wallet ahead: say so, not "cost -$x".
+        let (label, sign) = if total < 0.0 { ("NET GAIN", "+") } else { ("TOTAL COST", "") };
+        h += &format!(r#"<div class=row><b>{label}</b><b>{sign}{} · {:.2}%</b></div>"#, usd(total.abs()), total.abs() / r.gave_usd * 100.0);
     }
     let (class, stamp) = match r.verdict {
         Verdict::Cost => ("cost", "COST — CHECKED"),
@@ -274,7 +305,7 @@ fn fees(s: &tx::Swap, sol_usd: Option<f64>) -> String {
 }
 
 fn row(label: &str, value: &str, sub: &str) -> String {
-    let sub = if sub.is_empty() { String::new() } else { format!("<small>{sub}</small>") };
+    let sub = if sub.is_empty() { String::new() } else { format!(" <i>{sub}</i>") };
     format!(r#"<div class=row><span>{label}</span><span class=r>{value}{sub}</span></div>"#)
 }
 
@@ -285,7 +316,7 @@ fn empty_receipt() -> String {
 <div class=row><span>MARKET JUST BEFORE</span><span>—</span></div><hr class=dash>
 <div class=row><b>SWAP COST</b><span>—</span></div><hr class=dash>
 <div class=row><span>NETWORK FEE</span><span>—</span></div>
-<p class=note>Paste a swap's transaction signature above to print its receipt.</p>"#,
+<p class=note>Paste a swap's signature to print its receipt.</p>"#,
     )
 }
 
@@ -323,7 +354,8 @@ fn amount(leg: &Leg) -> String {
 /// Cents for bigger amounts; four decimals under $10, where cents would hide the cost.
 fn usd(x: f64) -> String {
     let digits = if x.abs() >= 10.0 { 2 } else { 4 };
-    format!("${x:.digits$}")
+    let sign = if x < 0.0 { "−" } else { "" };
+    format!("{sign}${:.digits$}", x.abs())
 }
 
 fn trim(s: &str) -> String {
@@ -351,7 +383,7 @@ fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str) 
 <link href="https://fonts.googleapis.com/css2?family=Rethink+Sans:wght@400;500;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel=stylesheet>
 <link rel=icon href="{icon}"><style>{CSS}</style><script>{THEME_JS}</script></head><body><main>
 <div class=check>
-<header><div class=top><h1>{logo}Slipcheck</h1><button class=theme type=button onclick="flipTheme()" aria-label="Switch between light and dark">◐</button></div><p>What did that swap really cost you?</p></header>
+<header><div class=top><h1><a class=home href="/">{logo}Slipcheck</a></h1><button class=theme type=button onclick="flipTheme()" aria-label="Switch between light and dark">◐</button></div><p>What did that swap really cost you?</p></header>
 <form method=get action="/"><input name=sig value="{value}" placeholder="Paste a swap's transaction signature" autocomplete=off spellcheck=false aria-label="Transaction signature"><button>Check</button></form>
 {status}
 </div>
@@ -391,9 +423,10 @@ main{max-width:460px;margin:0 auto;padding:32px 16px 48px;display:grid;gap:0 48p
 .explain b{color:var(--strong);font-weight:500}
 header h1{margin:0;color:var(--strong);font-size:32px;font-weight:700;display:flex;align-items:center;gap:10px}
 .logo{width:34px;height:34px}
+.home{display:flex;align-items:center;gap:10px;color:inherit;text-decoration:none}
 .top{display:flex;align-items:center;justify-content:space-between}
 .theme{padding:6px 10px;border:1px solid var(--line);background:transparent;color:var(--strong);font-size:16px;line-height:1}
-.paper-mark{display:block;width:28px;height:28px;margin:0 auto 8px;--knock:var(--paper)}
+.paper-mark{display:block;width:22px;height:22px;margin:0 auto 6px;--knock:var(--paper)}
 header p{margin:4px 0 24px}
 form{display:flex;gap:8px;margin-bottom:16px}
 input{flex:1;min-width:0;padding:11px 16px;border:1px solid var(--line);border-radius:9999px;background:transparent;color:var(--strong);font:inherit;font-size:14px}
@@ -402,19 +435,22 @@ button{padding:11px 20px;border:0;border-radius:9999px;background:var(--btn-bg);
 .pill .dim{color:var(--text)}
 .dot{width:8px;height:8px;border-radius:50%;background:currentColor}
 .green .dot{background:#1f9d55}.amber .dot{background:#d69e2e}.red .dot{background:#e53e3e}
-.paper{background:var(--paper);color:var(--ink);font:14px/1.6 "IBM Plex Mono",ui-monospace,monospace;padding:24px 20px;border-radius:8px}
-.paper h2{margin:0 0 16px;text-align:center;font-size:15px;font-weight:600;letter-spacing:.1em}
+/* Thermal-paper slip (design B, 5 Dec): faint grain, slight yellowing, rough torn bottom. */
+.slip{filter:drop-shadow(0 2px 6px rgba(0,0,0,.12))}
+.paper{background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .17 0 0 0 0 .16 0 0 0 0 .15 0 0 0 .09 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"),linear-gradient(var(--paper),#f4eee0);color:var(--ink);font:13px/1.55 "IBM Plex Mono",ui-monospace,monospace;padding:22px 22px 40px;clip-path:polygon(0 0,100% 0,100% calc(100% - 6px),99.6% calc(100% - 0.5px),97.9% calc(100% - 1.5px),95.5% calc(100% - 0.2px),92.6% calc(100% - 3.5px),90.6% calc(100% - 7.4px),87.1% calc(100% - 5.8px),84.2% calc(100% - 0.5px),81.3% calc(100% - 4.3px),78.0% calc(100% - 7.6px),75.5% calc(100% - 5.2px),72.9% calc(100% - 6.3px),70.7% calc(100% - 7.9px),68.1% calc(100% - 6.9px),65.2% calc(100% - 0.4px),62.8% calc(100% - 1.4px),59.8% calc(100% - 3.8px),58.0% calc(100% - 8.8px),55.9% calc(100% - 6.6px),52.7% calc(100% - 4.7px),50.0% calc(100% - 2.2px),47.1% calc(100% - 7.1px),45.0% calc(100% - 4.1px),42.4% calc(100% - 2.8px),40.0% calc(100% - 6.1px),38.1% calc(100% - 0.5px),36.5% calc(100% - 4.9px),34.2% calc(100% - 5.8px),31.6% calc(100% - 1.6px),28.4% calc(100% - 2.8px),26.7% calc(100% - 1.3px),24.6% calc(100% - 7.7px),23.0% calc(100% - 8.8px),20.7% calc(100% - 5.2px),17.3% calc(100% - 5.6px),15.4% calc(100% - 1.1px),12.2% calc(100% - 3.8px),10.6% calc(100% - 0.6px),8.2% calc(100% - 0.3px),5.7% calc(100% - 0.5px),3.4% calc(100% - 4.8px),1.8% calc(100% - 5.9px),0.0% calc(100% - 2.9px))}
+.paper h2{margin:0 0 12px;text-align:center;font-size:14px;font-weight:600;letter-spacing:.12em}
 .row{display:flex;justify-content:space-between;gap:12px}
 .row .r{text-align:right}
-.row small{display:block;color:var(--dim)}
+.row i{font-style:normal;color:var(--dim);margin-left:6px}
 .paper a{color:var(--ink)}
 .dim,.note{color:var(--dim)}
-.note{margin:4px 0;font-size:12px}
-hr{border:0;border-top:1px solid var(--ink);margin:12px 0}
+.note{margin:4px 0;font-size:11px}
+@media (max-width:480px){.paper{font-size:12px;padding:18px 14px 36px}}
+hr{border:0;border-top:1px solid var(--ink);margin:9px 0}
 hr.dash{border-top:1px dashed var(--dim)}
-.big{font-size:22px;font-weight:600;margin:4px 0 8px}
-.stamp{margin:20px auto 4px;width:max-content;padding:6px 14px;border:2px solid var(--noise);color:var(--noise);font-weight:600;letter-spacing:.05em;transform:rotate(-3deg)}
-.stamp.cost{border-color:var(--cost);color:var(--cost)}
+.big{font-size:20px;font-weight:600;margin:2px 0 4px}
+.stamp{margin:16px auto 0;width:max-content;padding:6px 14px;border:2px solid var(--noise);color:var(--noise);font-weight:600;letter-spacing:.05em;transform:rotate(-3deg)}
+.stamp.cost{border-color:var(--better);color:var(--better)}
 .stamp.better{border-color:var(--better);color:var(--better)}
 footer{margin-top:24px;font-size:12px;text-align:center}
 footer a{color:inherit}
@@ -441,6 +477,20 @@ mod tests {
         // character short can still decode to 64 bytes; the RPC then reports "not found".)
         assert!(matches!(kind("4coMqRdeNsj3VcUnSrVGS925MWRY1N756c1MLQ7j2ptuFWXGPUCysBeyyxgBZmu92QikprCDjkaE"), Kind::Neither));
         assert!(matches!(kind("4coMqRdeNsj3VcUnSrVGS925MWRY1N756c1MLQ7j2ptuFWXGPUCysBeyyxgBZmu92QikprCDjkaEeg6gHEBnnWG"), Kind::Signature));
+    }
+
+    #[test]
+    fn secrets_never_reach_the_page() {
+        let url = "https://mainnet.helius-rpc.com/?api-key=00000000-1111-2222-3333-444444444444".to_string();
+        let key = "00000000-1111-2222-3333-444444444444".to_string();
+        let Outcome::Error(e) = scrub(Outcome::Error(format!("error sending request for url ({url})")), &[url, key]) else { panic!() };
+        assert!(!e.contains("api-key") && !e.contains("4444"), "{e}");
+    }
+
+    #[test]
+    fn money_reads_naturally() {
+        assert_eq!(usd(-0.0038), "−$0.0038");
+        assert_eq!(usd(87.9044), "$87.90");
     }
 
     #[test]

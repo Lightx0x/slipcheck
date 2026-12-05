@@ -12,10 +12,15 @@ use std::sync::Arc;
 /// prints receipts in the terminal instead (several in one run share the pool cache).
 #[tokio::main]
 async fn main() {
-    dotenvy::dotenv().ok();
+    // .env wins over the shell: an old key exported earlier must never shadow the file.
+    dotenvy::dotenv_override().ok();
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| fail(&format!("{k} missing from .env")));
     let http = reqwest::Client::new();
-    let app = Arc::new(web::App { cg: price::CoinGecko::new(http.clone(), env("COINGECKO_API_KEY")), http, rpc_url: env("RPC_URL"), done: Default::default() });
+    let (rpc_url, cg_key) = (env("RPC_URL"), env("COINGECKO_API_KEY"));
+    // The RPC URL usually ends in the provider key (`?api-key=...`): hide the URL and each part.
+    let mut secrets = vec![rpc_url.clone(), cg_key.clone()];
+    secrets.extend(rpc_url.split(['?', '&', '=', '/']).filter(|p| p.len() >= 20).map(String::from));
+    let app = Arc::new(web::App { cg: price::CoinGecko::new(http.clone(), cg_key), http, rpc_url, secrets, done: Default::default() });
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {

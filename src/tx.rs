@@ -167,18 +167,35 @@ impl Tx {
     }
 }
 
-/// Parse a getTransaction JSON-RPC response.
+/// Parse a getTransaction JSON-RPC response. Errors are plain words for people.
 pub fn parse(body: &str) -> Result<Tx, String> {
     #[derive(Deserialize)]
     struct Resp {
         result: Option<Tx>,
         error: Option<serde_json::Value>,
     }
-    let r: Resp = serde_json::from_str(body).map_err(|e| format!("unreadable RPC response: {e}"))?;
+    let r: Resp = serde_json::from_str(body).map_err(|e| {
+        eprintln!("rpc: unreadable response: {e}");
+        "Got an unexpected answer from Solana. Try again in a moment.".to_string()
+    })?;
     if let Some(e) = r.error {
-        return Err(format!("RPC error: {e}"));
+        eprintln!("rpc: error {e}");
+        return Err(rpc_error(e["code"].as_i64().unwrap_or(0)));
     }
-    r.result.ok_or_else(|| "transaction not found (or not finalized yet)".into())
+    r.result.ok_or_else(|| {
+        "Transaction not found. If you just made it, wait about 15 seconds for it to be finalized; otherwise check the signature for a typo.".into()
+    })
+}
+
+/// Standard Solana RPC error codes, in plain words.
+fn rpc_error(code: i64) -> String {
+    match code {
+        -32602 => "That isn't a valid transaction signature.".into(),
+        -32015 => "This transaction uses a format Slipcheck can't read yet.".into(),
+        -32004 | -32007 | -32009 | -32011 => "Solana's data provider no longer has this transaction's details (it may be very old).".into(),
+        -32005 | -32016 => "Solana's data provider is catching up. Try again in a few seconds.".into(),
+        _ => format!("Solana returned an error for this transaction (code {code})."),
+    }
 }
 
 #[cfg(test)]
@@ -227,6 +244,15 @@ mod tests {
         assert_eq!(s.gave.mint, "F48FcVZSX7yj17mN8ig4GQKY6gM4QK3gzRgxTrTegam4");
         assert_eq!(s.gave.raw, 129_572_983);
         assert_eq!(s.got.mint, WSOL);
+    }
+
+    #[test]
+    fn rpc_errors_read_as_plain_words() {
+        let err = |code: i64| parse(&format!(r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":{code},"message":"x"}}}}"#)).err().unwrap();
+        assert_eq!(err(-32602), "That isn't a valid transaction signature.");
+        assert!(err(-32015).contains("can't read yet"));
+        assert!(parse(r#"{"jsonrpc":"2.0","id":1,"result":null}"#).err().unwrap().starts_with("Transaction not found"));
+        assert!(!parse("<html>").err().unwrap().contains("html"));
     }
 
     // From the 4 Dec test set; amounts checked against Solscan.
