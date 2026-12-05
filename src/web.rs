@@ -451,20 +451,22 @@ fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str, 
 
 /// Light or dark: follows the device until the toggle is used, then remembers the choice in
 /// this browser. Runs before the page paints, so there's no flash of the wrong theme.
-/// `busy` shows that a check is running while the server works (cold checks can take seconds);
+/// `busy` shows a running timer while the server works (cold checks can take seconds); the
+/// receipt page then shows the real total.
 /// coming back with the browser's Back button reloads, so the button is never left disabled.
 const THEME_JS: &str = "try{var t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}\
 function flipTheme(){var d=document.documentElement,dark=d.dataset.theme?d.dataset.theme==='dark':matchMedia('(prefers-color-scheme: dark)').matches;\
 d.dataset.theme=dark?'light':'dark';try{localStorage.setItem('theme',d.dataset.theme)}catch(e){}}\
-function busy(v){if(!String(v).trim())return true;var b=document.querySelector('form button'),c=document.querySelector('.check'),p=c.querySelector('.pill');\
-if(!p){p=document.createElement('p');c.appendChild(p)}p.className='pill amber busy';p.innerHTML='<span class=dot></span>Checking: reading Solana, then market prices…';\
-b.textContent='Checking…';b.disabled=true;document.querySelectorAll('.slip,.more').forEach(function(e){e.style.opacity=.45});return true}\
+function busy(v){if(!String(v).trim())return true;var c=document.querySelector('.check'),p=c.querySelector('.pill'),m=document.querySelector('.more');\
+if(p)p.remove();if(m)m.style.display='none';document.querySelector('form button').disabled=true;\
+var r=document.createElement('div');r.className='run';r.innerHTML='<span class=spin></span><span>Checking the swap</span><span class=t>0.0s</span>';c.appendChild(r);\
+var t0=Date.now();setInterval(function(){r.lastChild.textContent=((Date.now()-t0)/1000).toFixed(1)+'s'},100);return true}\
 addEventListener('pageshow',function(e){if(e.persisted)location.reload()});";
 
 const CSS: &str = r#"
-:root{--bg:#f5f5f5;--text:#737373;--strong:#171717;--line:#e5e7eb;--btn-bg:#171717;--btn-fg:#fafafa;--paper:#fbf8f1;--ink:#2b2a27;--dim:#8b877d;--cost:#b3261e;--better:#1f7a4d;--noise:#6b6b6b;--amber:#b7791f;--acc:#9945ff;--acc-text:#7c2fe0;--dots:rgba(0,0,0,.055)}
-@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#171717;--text:#a1a1a1;--strong:#fafafa;--line:#374151;--btn-bg:#fafafa;--btn-fg:#171717;--acc-text:#a65cff;--dots:rgba(255,255,255,.045)}}
-:root[data-theme=dark]{--bg:#171717;--text:#a1a1a1;--strong:#fafafa;--line:#374151;--btn-bg:#fafafa;--btn-fg:#171717;--acc-text:#a65cff;--dots:rgba(255,255,255,.045)}
+:root{--bg:#f4f2ec;--text:#6e695f;--strong:#0a0a0a;--line:#e3dfd5;--field:#fbfaf6;--btn-bg:#0a0a0a;--btn-fg:#f3efe7;--slip-shadow:drop-shadow(0 2px 6px rgba(0,0,0,.12));--paper:#fbf8f1;--ink:#2b2a27;--dim:#8b877d;--cost:#b3261e;--better:#1f7a4d;--noise:#6b6b6b;--amber:#b7791f;--acc:#9945ff;--acc-text:#7c2fe0;--dots:rgba(0,0,0,.055)}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#0a0a0a;--text:#a39e94;--strong:#f3efe7;--line:#262626;--field:#121212;--btn-bg:#f2f1e9;--btn-fg:#0a0a0a;--slip-shadow:drop-shadow(0 24px 40px rgba(0,0,0,.6));--acc-text:#a65cff;--dots:rgba(255,255,255,.045)}}
+:root[data-theme=dark]{--bg:#0a0a0a;--text:#a39e94;--strong:#f3efe7;--line:#262626;--field:#121212;--btn-bg:#f2f1e9;--btn-fg:#0a0a0a;--slip-shadow:drop-shadow(0 24px 40px rgba(0,0,0,.6));--acc-text:#a65cff;--dots:rgba(255,255,255,.045)}
 *{box-sizing:border-box}
 body{margin:0;background:radial-gradient(var(--dots) 1px,transparent 1.5px) 0 0/22px 22px,var(--bg);color:var(--text);font:16px/1.5 "Rethink Sans",system-ui,sans-serif}
 main{max-width:460px;margin:0 auto;padding:32px 16px 48px;display:grid;gap:0 48px;grid-template-areas:"check" "slip" "more" "foot"}
@@ -487,22 +489,23 @@ header h1{margin:0;color:var(--strong);font-size:32px;font-weight:700;display:fl
 .try{margin:-4px 0 16px;font-size:13px}
 .try a{color:var(--acc-text)}
 .top{display:flex;align-items:center;justify-content:space-between}
-.theme{padding:6px 10px;border:1px solid var(--line);background:var(--bg);color:var(--strong);font-size:16px;line-height:1}
+.theme{padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--field);color:var(--strong);font-size:16px;line-height:1}
 .paper-mark{display:block;width:22px;height:22px;margin:0 auto 6px}
 header p{margin:4px 0 24px}
 form{display:flex;gap:8px;margin-bottom:16px}
-input{flex:1;min-width:0;padding:11px 16px;border:1px solid var(--line);border-radius:9999px;background:var(--bg);color:var(--strong);font:inherit;font-size:14px}
-button{padding:11px 20px;border:0;border-radius:9999px;background:var(--btn-bg);color:var(--btn-fg);font:inherit;font-size:14px;font-weight:500;cursor:pointer}
-form button{background:var(--acc);color:#fff}
+input{flex:1;min-width:0;padding:11px 16px;border:1px solid var(--line);border-radius:6px;background:var(--field);color:var(--strong);font:inherit;font-size:14px}
+button{padding:11px 20px;border:0;border-radius:6px;background:var(--btn-bg);color:var(--btn-fg);font:inherit;font-size:14px;font-weight:500;cursor:pointer}
 input:focus{outline:2px solid var(--acc);outline-offset:1px}
-.pill{display:inline-flex;align-items:center;gap:8px;margin:0 0 16px;padding:6px 12px;border:1px solid var(--line);background:var(--bg);border-radius:9999px;font-size:14px;color:var(--strong)}
+.pill{display:inline-flex;align-items:center;gap:8px;margin:0 0 16px;padding:6px 12px;border:1px solid var(--line);background:var(--field);border-radius:6px;font-size:14px;color:var(--strong)}
 .pill .dim{color:var(--text)}
 .dot{width:8px;height:8px;border-radius:50%;background:currentColor}
-.busy .dot{animation:pulse 1s ease-in-out infinite alternate}@keyframes pulse{to{opacity:.25}}
-button:disabled{opacity:.7;cursor:wait}
+.run{display:flex;align-items:center;gap:10px;margin:0 0 16px;padding:8px 12px;border:1px solid var(--line);border-radius:6px;background:var(--field);font-size:14px;color:var(--strong)}
+.run .t{margin-left:auto;font:12px "IBM Plex Mono",ui-monospace,monospace;color:var(--text);font-variant-numeric:tabular-nums}
+.spin{width:12px;height:12px;border:1.5px solid var(--line);border-top-color:var(--acc);border-radius:50%;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(1turn)}}
+button:disabled{cursor:wait}
 .green .dot{background:#1f9d55}.amber .dot{background:#d69e2e}.red .dot{background:#e53e3e}
 /* Thermal-paper slip (design B, 5 Dec): faint grain, slight yellowing, rough torn bottom. */
-.slip{filter:drop-shadow(0 2px 6px rgba(0,0,0,.12))}
+.slip{filter:var(--slip-shadow)}
 .paper{background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .17 0 0 0 0 .16 0 0 0 0 .15 0 0 0 .09 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"),linear-gradient(var(--paper),#f4eee0);color:var(--ink);font:13px/1.55 "IBM Plex Mono",ui-monospace,monospace;padding:22px 22px 40px;clip-path:polygon(0 0,100% 0,100% calc(100% - 6px),99.6% calc(100% - 0.5px),97.9% calc(100% - 1.5px),95.5% calc(100% - 0.2px),92.6% calc(100% - 3.5px),90.6% calc(100% - 7.4px),87.1% calc(100% - 5.8px),84.2% calc(100% - 0.5px),81.3% calc(100% - 4.3px),78.0% calc(100% - 7.6px),75.5% calc(100% - 5.2px),72.9% calc(100% - 6.3px),70.7% calc(100% - 7.9px),68.1% calc(100% - 6.9px),65.2% calc(100% - 0.4px),62.8% calc(100% - 1.4px),59.8% calc(100% - 3.8px),58.0% calc(100% - 8.8px),55.9% calc(100% - 6.6px),52.7% calc(100% - 4.7px),50.0% calc(100% - 2.2px),47.1% calc(100% - 7.1px),45.0% calc(100% - 4.1px),42.4% calc(100% - 2.8px),40.0% calc(100% - 6.1px),38.1% calc(100% - 0.5px),36.5% calc(100% - 4.9px),34.2% calc(100% - 5.8px),31.6% calc(100% - 1.6px),28.4% calc(100% - 2.8px),26.7% calc(100% - 1.3px),24.6% calc(100% - 7.7px),23.0% calc(100% - 8.8px),20.7% calc(100% - 5.2px),17.3% calc(100% - 5.6px),15.4% calc(100% - 1.1px),12.2% calc(100% - 3.8px),10.6% calc(100% - 0.6px),8.2% calc(100% - 0.3px),5.7% calc(100% - 0.5px),3.4% calc(100% - 4.8px),1.8% calc(100% - 5.9px),0.0% calc(100% - 2.9px))}
 .paper h2{margin:0 0 12px;text-align:center;font-size:14px;font-weight:600;letter-spacing:.12em}
 .row{display:flex;justify-content:space-between;gap:12px}
