@@ -426,8 +426,8 @@ fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str, 
 {meta}<link rel=icon href="{icon}"><style>{CSS}</style><script>{THEME_JS}</script></head><body><main>
 <div class=check>
 <header><div class=top><h1><a class=home href="/">{logo}Slipcheck</a></h1><button class=theme type=button onclick="flipTheme()" aria-label="Switch between light and dark">◐</button></div><p>What did that swap really cost you?</p></header>
-<form method=get action="/"><input name=sig value="{value}" placeholder="Paste a swap's transaction signature" autocomplete=off spellcheck=false aria-label="Transaction signature"><button>Check</button></form>
-<p class=try>No signature? <a href="/r/{EXAMPLE_SIG}">Review a $2 SOL → USDC Phantom swap</a></p>
+<form method=get action="/" onsubmit="return busy(this.sig.value)"><input name=sig value="{value}" placeholder="Paste a swap's transaction signature" autocomplete=off spellcheck=false aria-label="Transaction signature"><button>Check</button></form>
+<p class=try>No signature? <a href="/r/{EXAMPLE_SIG}" onclick="busy(1)">Review a $2 SOL → USDC Phantom swap</a></p>
 {status}
 </div>
 <div class=slip>{receipt}</div>
@@ -442,9 +442,15 @@ fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str, 
 
 /// Light or dark: follows the device until the toggle is used, then remembers the choice in
 /// this browser. Runs before the page paints, so there's no flash of the wrong theme.
+/// `busy` shows that a check is running while the server works (cold checks can take seconds);
+/// coming back with the browser's Back button reloads, so the button is never left disabled.
 const THEME_JS: &str = "try{var t=localStorage.getItem('theme');if(t)document.documentElement.dataset.theme=t}catch(e){}\
 function flipTheme(){var d=document.documentElement,dark=d.dataset.theme?d.dataset.theme==='dark':matchMedia('(prefers-color-scheme: dark)').matches;\
-d.dataset.theme=dark?'light':'dark';try{localStorage.setItem('theme',d.dataset.theme)}catch(e){}}";
+d.dataset.theme=dark?'light':'dark';try{localStorage.setItem('theme',d.dataset.theme)}catch(e){}}\
+function busy(v){if(!String(v).trim())return true;var b=document.querySelector('form button'),c=document.querySelector('.check'),p=c.querySelector('.pill');\
+if(!p){p=document.createElement('p');c.appendChild(p)}p.className='pill amber busy';p.innerHTML='<span class=dot></span>Checking: reading Solana, then market prices…';\
+b.textContent='Checking…';b.disabled=true;document.querySelectorAll('.slip,.more').forEach(function(e){e.style.opacity=.45});return true}\
+addEventListener('pageshow',function(e){if(e.persisted)location.reload()});";
 
 const CSS: &str = r#"
 :root{--knock:var(--bg);--bg:#f5f5f5;--text:#737373;--strong:#171717;--line:#e5e7eb;--btn-bg:#171717;--btn-fg:#fafafa;--paper:#fbf8f1;--ink:#2b2a27;--dim:#8b877d;--cost:#b3261e;--better:#1f7a4d;--noise:#6b6b6b;--amber:#b7791f;--acc:#9945ff;--acc-text:#7c2fe0;--dots:rgba(0,0,0,.055)}
@@ -481,6 +487,8 @@ input:focus{outline:2px solid var(--acc);outline-offset:1px}
 .pill{display:inline-flex;align-items:center;gap:8px;margin:0 0 16px;padding:6px 12px;border:1px solid var(--line);background:var(--bg);border-radius:9999px;font-size:14px;color:var(--strong)}
 .pill .dim{color:var(--text)}
 .dot{width:8px;height:8px;border-radius:50%;background:currentColor}
+.busy .dot{animation:pulse 1s ease-in-out infinite alternate}@keyframes pulse{to{opacity:.25}}
+button:disabled{opacity:.7;cursor:wait}
 .green .dot{background:#1f9d55}.amber .dot{background:#d69e2e}.red .dot{background:#e53e3e}
 /* Thermal-paper slip (design B, 5 Dec): faint grain, slight yellowing, rough torn bottom. */
 .slip{filter:drop-shadow(0 2px 6px rgba(0,0,0,.12))}
