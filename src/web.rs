@@ -366,21 +366,30 @@ fn paper(inner: &str) -> String {
     format!(r#"<section class=paper>{}<h2>S L I P C H E C K</h2>{inner}</section>"#, mark("paper-mark"))
 }
 
-/// The logo: a torn-off receipt with a tick (design B, chosen 5 Dec). The receipt takes the
-/// text colour; the tick is cut out in the background colour (`--knock`).
-const MARK_PATH: &str = "M14 6 H50 V52 L44 58 L38 52 L32 58 L26 52 L20 58 L14 52 V6 Z";
+/// The logo: a receipt printed in thermal-printer dots, with the tick left unprinted and a
+/// torn bottom row (design C, chosen 5 Dec). Each `#` is one dot.
+const PIXELS: [&str; 11] = ["#########", "#########", "#######..", "######..#", "#.###..##", "#..#..###", "##...####", "###.#####", "#########", "#########", "#.#.#.#.#"];
 
-fn mark(class: &str) -> String {
-    format!(
-        r#"<svg class={class} viewBox="0 0 64 64" aria-hidden=true><path d="{MARK_PATH}" fill="currentColor"/><path d="M22 30 L29 37 L43 21" fill="none" stroke="var(--knock)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
-    )
+/// The dots as SVG squares in `fill` (a colour, or `currentColor` to follow the text).
+fn dots(fill: &str) -> String {
+    let mut out = String::new();
+    for (y, row) in PIXELS.iter().enumerate() {
+        for (x, c) in row.chars().enumerate() {
+            if c == '#' {
+                out += &format!("<rect x='{}' y='{}' width='4.2' height='4.2' fill='{fill}'/>", 10 + x * 5, 4 + y * 5);
+            }
+        }
+    }
+    out
 }
 
-/// The same mark as the browser-tab icon, dark on light tabs and light on dark ones.
+fn mark(class: &str) -> String {
+    format!(r#"<svg class={class} viewBox="0 0 64 64" shape-rendering=crispEdges aria-hidden=true>{}</svg>"#, dots("currentColor"))
+}
+
+/// The same mark as the browser-tab icon, in the purple accent: clear on light and dark tabs.
 fn favicon() -> String {
-    let svg = format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><style>.p{{fill:#171717}}.q{{stroke:#fff}}@media(prefers-color-scheme:dark){{.p{{fill:#fafafa}}.q{{stroke:#171717}}}}</style><path class='p' d='{MARK_PATH}'/><path class='q' d='M22 30 L29 37 L43 21' fill='none' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'/></svg>"
-    );
+    let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' shape-rendering='crispEdges'>{}</svg>", dots("#9945ff"));
     format!("data:image/svg+xml,{}", svg.replace('#', "%23").replace('<', "%3C").replace('>', "%3E"))
 }
 
@@ -425,7 +434,7 @@ fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str, 
 <link href="https://fonts.googleapis.com/css2?family=Rethink+Sans:wght@400;500;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel=stylesheet>
 {meta}<link rel=icon href="{icon}"><style>{CSS}</style><script>{THEME_JS}</script></head><body><main>
 <div class=check>
-<header><div class=top><h1><a class=home href="/">{logo}Slipcheck</a></h1><button class=theme type=button onclick="flipTheme()" aria-label="Switch between light and dark">◐</button></div><p>What did that swap really cost you?</p></header>
+<header><div class=top><h1><a class=home href="/">{logo}<span class=word>slipcheck<span class=cursor>_</span></span></a></h1><button class=theme type=button onclick="flipTheme()" aria-label="Switch between light and dark">◐</button></div><p>What did that swap really cost you?</p></header>
 <form method=get action="/" onsubmit="return busy(this.sig.value)"><input name=sig value="{value}" placeholder="Paste a swap's transaction signature" autocomplete=off spellcheck=false aria-label="Transaction signature"><button>Check</button></form>
 <p class=try>No signature? <a href="/r/{EXAMPLE_SIG}" onclick="busy(1)">Review a $2 SOL → USDC Phantom swap</a></p>
 {status}
@@ -453,7 +462,7 @@ b.textContent='Checking…';b.disabled=true;document.querySelectorAll('.slip,.mo
 addEventListener('pageshow',function(e){if(e.persisted)location.reload()});";
 
 const CSS: &str = r#"
-:root{--knock:var(--bg);--bg:#f5f5f5;--text:#737373;--strong:#171717;--line:#e5e7eb;--btn-bg:#171717;--btn-fg:#fafafa;--paper:#fbf8f1;--ink:#2b2a27;--dim:#8b877d;--cost:#b3261e;--better:#1f7a4d;--noise:#6b6b6b;--amber:#b7791f;--acc:#9945ff;--acc-text:#7c2fe0;--dots:rgba(0,0,0,.055)}
+:root{--bg:#f5f5f5;--text:#737373;--strong:#171717;--line:#e5e7eb;--btn-bg:#171717;--btn-fg:#fafafa;--paper:#fbf8f1;--ink:#2b2a27;--dim:#8b877d;--cost:#b3261e;--better:#1f7a4d;--noise:#6b6b6b;--amber:#b7791f;--acc:#9945ff;--acc-text:#7c2fe0;--dots:rgba(0,0,0,.055)}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#171717;--text:#a1a1a1;--strong:#fafafa;--line:#374151;--btn-bg:#fafafa;--btn-fg:#171717;--acc-text:#a65cff;--dots:rgba(255,255,255,.045)}}
 :root[data-theme=dark]{--bg:#171717;--text:#a1a1a1;--strong:#fafafa;--line:#374151;--btn-bg:#fafafa;--btn-fg:#171717;--acc-text:#a65cff;--dots:rgba(255,255,255,.045)}
 *{box-sizing:border-box}
@@ -472,12 +481,14 @@ main{max-width:460px;margin:0 auto;padding:32px 16px 48px;display:grid;gap:0 48p
 .explain b{color:var(--strong);font-weight:500}
 header h1{margin:0;color:var(--strong);font-size:32px;font-weight:700;display:flex;align-items:center;gap:10px}
 .logo{width:34px;height:34px;color:var(--acc)}
+.word{font-family:"IBM Plex Mono",ui-monospace,monospace;font-weight:600;font-size:30px;letter-spacing:-.01em}
+.cursor{color:var(--acc)}
 .home{display:flex;align-items:center;gap:10px;color:inherit;text-decoration:none}
 .try{margin:-4px 0 16px;font-size:13px}
 .try a{color:var(--acc-text)}
 .top{display:flex;align-items:center;justify-content:space-between}
 .theme{padding:6px 10px;border:1px solid var(--line);background:var(--bg);color:var(--strong);font-size:16px;line-height:1}
-.paper-mark{display:block;width:22px;height:22px;margin:0 auto 6px;--knock:var(--paper)}
+.paper-mark{display:block;width:22px;height:22px;margin:0 auto 6px}
 header p{margin:4px 0 24px}
 form{display:flex;gap:8px;margin-bottom:16px}
 input{flex:1;min-width:0;padding:11px 16px;border:1px solid var(--line);border-radius:9999px;background:var(--bg);color:var(--strong);font:inherit;font-size:14px}
