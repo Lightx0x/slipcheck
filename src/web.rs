@@ -311,7 +311,9 @@ fn market(c: &Card, m: &Market) -> String {
         Verdict::Better => format!("+{} · {:.2}% better", usd(-r.cost_usd), -r.cost_pct),
         _ => format!("{} · {:.2}%", usd(r.cost_usd), r.cost_pct),
     };
-    h += &format!(r#"<div class=row><b>SWAP COST</b></div><div class=big>{headline}</div>"#);
+    // A gain under a "cost" label reads as a contradiction.
+    let label = if r.verdict == Verdict::Better { "VERSUS MARKET" } else { "SWAP COST" };
+    h += &format!(r#"<div class=row><b>{label}</b></div><div class=big>{headline}</div>"#);
     h += &format!(
         r#"<div class=row><span>Price wobble before swap</span><span>{:.2}%</span></div>"#,
         r.band_pct
