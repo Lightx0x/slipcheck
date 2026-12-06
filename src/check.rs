@@ -25,6 +25,8 @@ pub struct Card {
     pub gave_symbol: String,
     pub got_symbol: String,
     pub market: Result<Market, String>,
+    /// SOL's price just before the swap, when known: shows the fee in $ even if the swap can't be priced.
+    pub sol_usd: Option<f64>,
     pub tx_time: Duration,
     pub price_time: Duration,
 }
@@ -64,8 +66,8 @@ pub async fn check(http: &reqwest::Client, cg: &CoinGecko, rpc_url: &str, input:
         Ok(Err(reason)) => return Outcome::NotSwap(reason.to_string()),
         Ok(Ok(s)) => s,
     };
-    let (market, gave_symbol, got_symbol) = market(cg, &swap).await;
-    Outcome::Swap(Card { swap, gave_symbol, got_symbol, market, tx_time, price_time: start.elapsed() - tx_time })
+    let (market, sol_usd, gave_symbol, got_symbol) = market(cg, &swap).await;
+    Outcome::Swap(Card { swap, gave_symbol, got_symbol, market, sol_usd, tx_time, price_time: start.elapsed() - tx_time })
 }
 
 pub struct Wallet {
@@ -106,8 +108,8 @@ pub async fn wallet(http: &reqwest::Client, cg: &CoinGecko, rpc_url: &str, addre
     let cards = futures_util::stream::iter(swaps)
         .map(|swap| async move {
             let t = Instant::now();
-            let (market, gave_symbol, got_symbol) = market(cg, &swap).await;
-            Card { swap, gave_symbol, got_symbol, market, tx_time: Duration::ZERO, price_time: t.elapsed() }
+            let (market, sol_usd, gave_symbol, got_symbol) = market(cg, &swap).await;
+            Card { swap, gave_symbol, got_symbol, market, sol_usd, tx_time: Duration::ZERO, price_time: t.elapsed() }
         })
         .buffered(5)
         .collect()
@@ -130,7 +132,7 @@ pub struct Summary {
     /// Sum of each priced receipt's total, and that as a % of everything given (big swaps weigh more).
     pub total_usd: f64,
     pub total_pct: f64,
-    /// (index into the cards, its total $, its total %) for the swap that lost the most, if any lost.
+    /// (index into the cards, its total $, its total %) for the worse-than-market swap that lost the most, if any.
     pub costliest: Option<(usize, f64, f64)>,
 }
 
@@ -148,7 +150,7 @@ pub fn summary(cards: &[Card]) -> Summary {
         let t = total_usd(c, m);
         s.total_usd += t;
         given += m.receipt.gave_usd;
-        if t < 0.0 && s.costliest.is_none_or(|(_, worst, _)| t < worst) {
+        if m.receipt.verdict == Verdict::Cost && s.costliest.is_none_or(|(_, worst, _)| t < worst) {
             s.costliest = Some((i, t, t / m.receipt.gave_usd * 100.0));
         }
     }
@@ -158,7 +160,7 @@ pub fn summary(cards: &[Card]) -> Summary {
     s
 }
 
-async fn market(cg: &CoinGecko, swap: &tx::Swap) -> (Result<Market, String>, String, String) {
+async fn market(cg: &CoinGecko, swap: &tx::Swap) -> (Result<Market, String>, Option<f64>, String, String) {
     let (gave, got, ts) = (swap.gave.ui(), swap.got.ui(), swap.block_time);
     let (mut gave_symbol, mut got_symbol) = (short_mint(&swap.gave.mint), short_mint(&swap.got.mint));
     // Both tokens trade in one deep pool: use its own exchange rate (one market, one band).
@@ -178,7 +180,8 @@ async fn market(cg: &CoinGecko, swap: &tx::Swap) -> (Result<Market, String>, Str
                 sol_usd: sol_usd(swap, &receipt).or(sol),
                 receipt,
             };
-            return (Ok(m), gave_symbol, got_symbol);
+            let sol_usd = m.sol_usd;
+            return (Ok(m), sol_usd, gave_symbol, got_symbol);
         }
     }
     // Otherwise: each token's USD price from its own best pool.
@@ -191,7 +194,13 @@ async fn market(cg: &CoinGecko, swap: &tx::Swap) -> (Result<Market, String>, Str
     }
     let (g, r) = match (g, r) {
         (Ok(g), Ok(r)) => (g, r),
-        (Err(e), _) | (_, Err(e)) => return (Err(e), gave_symbol, got_symbol),
+        (g, r) => {
+            // Unpriced, but SOL's price may still be known (from a SOL leg that priced) for the fee.
+            let leg = |p: &Result<Reference, String>, mint: &str| p.as_ref().ok().filter(|_| mint == tx::WSOL).map(|p| p.candle.close);
+            let sol = leg(&g, &swap.gave.mint).or(leg(&r, &swap.got.mint)).or(sol);
+            let e = g.err().or(r.err()).unwrap_or_default();
+            return (Err(e), sol, gave_symbol, got_symbol);
+        }
     };
     let receipt = receipt::receipt(gave, &g, got, &r);
     let mut pools = vec![(g.pool.name.clone(), g.pool.address.clone())];
@@ -208,7 +217,8 @@ async fn market(cg: &CoinGecko, swap: &tx::Swap) -> (Result<Market, String>, Str
         sol_usd: sol_usd(swap, &receipt).or(sol),
         receipt,
     };
-    (Ok(m), gave_symbol, got_symbol)
+    let sol_usd = m.sol_usd;
+    (Ok(m), sol_usd, gave_symbol, got_symbol)
 }
 
 /// SOL's price just before the swap when neither leg is SOL (e.g. USDC -> JUP), so the network
@@ -267,7 +277,7 @@ mod tests {
         let got_usd = gave_usd * (1.0 - cost_pct / 100.0);
         let receipt = Receipt { gave_usd, got_usd, cost_usd: gave_usd - got_usd, cost_pct, band_pct, verdict: receipt::verdict(cost_pct, band_pct) };
         let market = Market { receipt, lines: vec![], pools: vec![], step: Step::Second, age: 1, sol_usd, range: None };
-        Card { swap, gave_symbol: "SOL".into(), got_symbol: "USDC".into(), market: Ok(market), tx_time: Duration::ZERO, price_time: Duration::ZERO }
+        Card { swap, gave_symbol: "SOL".into(), got_symbol: "USDC".into(), sol_usd, market: Ok(market), tx_time: Duration::ZERO, price_time: Duration::ZERO }
     }
 
     #[test]
@@ -289,6 +299,13 @@ mod tests {
         let (i, t, _) = s.costliest.unwrap();
         assert_eq!(i, 0);
         assert!((t - (-1.0 - fee)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_fair_price_swap_is_never_the_costliest() {
+        // Fair-price swaps only lose their fee; with no worse swap there's no costliest.
+        let s = summary(&[card(0.2, 0.5, 200.0, Some(100.0)), card(-2.0, 0.5, 50.0, Some(100.0))]);
+        assert!(s.costliest.is_none());
     }
 
     #[test]

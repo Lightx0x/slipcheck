@@ -322,12 +322,10 @@ fn summary_slip(address: &str, w: &check::Wallet, s: &check::Summary) -> String 
     h += &row("SWAPS CHECKED", &n.to_string(), "");
     h += &row("PRICED", &format!("{} of {n}", s.priced), "");
     h += &row("VERDICTS", &format!("{} worse · {} better · {} fair", s.worse, s.better, s.fair), "");
-    h += "<hr class=dash>";
-    match s.costliest {
-        Some((i, t, p)) => {
-            h += &format!(r##"<div class=row><span>COSTLIEST</span><span class=r>{} · {} <a href="#" onclick="return go({},0)">swap {} ›</a></span></div>"##, plus_usd(t), pct(p), i + 1, i + 1)
-        }
-        None => h += &row("COSTLIEST", "none lost money", ""),
+    // Only worse-than-market swaps can be the costliest; with none, the row is left out.
+    if let Some((i, t, p)) = s.costliest {
+        h += "<hr class=dash>";
+        h += &format!(r##"<div class=row><span>COSTLIEST</span><span class=r>{} · {} <a href="#" onclick="return go({},0)">swap {} ›</a></span></div>"##, plus_usd(t), pct(p), i + 1, i + 1)
     }
     h += "<hr>";
     h += &format!(r#"<div class="row total"><b>TOTAL</b><b>{} · {}</b></div>"#, plus_usd(s.total_usd), pct(s.total_pct));
@@ -386,7 +384,7 @@ fn receipt(c: &Card) -> String {
             // The detail (pools tried, API replies) is for the log, not for people.
             eprintln!("price: {e}");
             h += r#"<div class=row><b>NO RECENT MARKET PRICE</b></div><p class=note>None of these tokens' pools traded close enough to the swap to give a fair market price, so it can't be checked. If the swap is only minutes old, try again shortly.</p>"#;
-            h += &fee_row(s, None);
+            h += &fee_row(s, c.sol_usd);
             h += &deposit_row(s);
             h += r#"<div class=stamp>NOT CHECKED</div>"#;
         }
@@ -558,7 +556,7 @@ fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str) 
 <link href="https://fonts.googleapis.com/css2?family=Rethink+Sans:wght@400;500;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel=stylesheet>
 <link rel=icon href="{icon}"><style>{CSS}</style><script>{THEME_JS}</script></head><body><main>
 <div class=check>
-<header><div class=top><h1><a class=home href="/">{logo}<span class=word>slipcheck<span class=cursor>_</span></span></a></h1><button class=theme type=button onclick="flipTheme()" aria-label="Switch between light and dark">◐</button></div><p class=what>Checks a swap, or a wallet's last 20, against the market price the second before, and tells you if you got a better, worse or fair price.</p></header>
+<header><div class=top><h1><a class=home href="/">{logo}<span class=word>slipcheck<span class=cursor>_</span></span></a></h1><button class=theme type=button onclick="flipTheme()" aria-label="Switch between light and dark">◐</button></div><p class=what>Checks if your swap got a better, worse or fair price than the market.</p></header>
 <form method=get action="/" onsubmit="return busy(this.sig.value)"><input name=sig value="{value}" placeholder="Paste a swap's signature or a wallet address" autocomplete=off spellcheck=false aria-label="Swap signature or wallet address"><button>Check</button></form>
 <p class=try>No signature? <a href="/?sig={EXAMPLE_SIG}" onclick="busy(1)">Review a $2 SOL → USDC Phantom swap</a></p>
 {status}
