@@ -88,7 +88,7 @@ pub fn pair_receipt(gave: f64, gave_is_base: bool, got: f64, rate: &Reference, g
     Receipt { gave_usd, got_usd, cost_usd: gave_usd - got_usd, cost_pct, band_pct, verdict: verdict(cost_pct, band_pct) }
 }
 
-fn verdict(cost_pct: f64, band_pct: f64) -> Verdict {
+pub fn verdict(cost_pct: f64, band_pct: f64) -> Verdict {
     if cost_pct.abs() <= band_pct {
         Verdict::WithinNoise
     } else if cost_pct > 0.0 {

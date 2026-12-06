@@ -1,10 +1,15 @@
 //! One check from start to finish: fetch the transaction, read the swap, price it.
 //! Shared by the website and the CLI.
 
-use crate::price::{CoinGecko, Reference, Step};
-use crate::receipt::{self, Receipt};
+use crate::price::{self, CoinGecko, Reference, Step};
+use crate::receipt::{self, Receipt, Verdict};
 use crate::{rpc, tx};
+use futures_util::StreamExt;
 use std::time::{Duration, Instant};
+
+/// Wallet mode: the most recent swaps it checks, and how many pages of history it reads.
+pub const WALLET_SWAPS: usize = 20;
+const WALLET_PAGES: usize = 3;
 
 pub enum Outcome {
     /// A swap, with its market comparison (or why there is none).
@@ -61,6 +66,96 @@ pub async fn check(http: &reqwest::Client, cg: &CoinGecko, rpc_url: &str, input:
     };
     let (market, gave_symbol, got_symbol) = market(cg, &swap).await;
     Outcome::Swap(Card { swap, gave_symbol, got_symbol, market, tx_time, price_time: start.elapsed() - tx_time })
+}
+
+pub struct Wallet {
+    /// The wallet's swaps, newest first, each with its market comparison (or why there is none).
+    pub cards: Vec<Card>,
+    /// Transactions read to find them.
+    pub scanned: usize,
+    pub fetch_time: Duration,
+    pub price_time: Duration,
+}
+
+/// The wallet's most recent simple swaps since prices begin (it must have signed them), each
+/// priced exactly like a single check. A few are priced at a time so the price API isn't flooded.
+pub async fn wallet(http: &reqwest::Client, cg: &CoinGecko, rpc_url: &str, address: &str) -> Result<Wallet, String> {
+    let start = Instant::now();
+    let (mut swaps, mut scanned, mut page) = (Vec::new(), 0, None);
+    for _ in 0..WALLET_PAGES {
+        let body = rpc::wallet_page(http, rpc_url, address, price::HISTORY_START, page.as_deref()).await?;
+        let (txs, next) = tx::parse_page(&body)?;
+        for t in txs {
+            scanned += 1;
+            if t.signer() != address {
+                continue; // tokens someone else sent: not this wallet's swap
+            }
+            if let Ok(s) = t.swap() {
+                swaps.push(s);
+            }
+            if swaps.len() == WALLET_SWAPS {
+                break;
+            }
+        }
+        if swaps.len() == WALLET_SWAPS || next.is_none() {
+            break;
+        }
+        page = next;
+    }
+    let fetch_time = start.elapsed();
+    let cards = futures_util::stream::iter(swaps)
+        .map(|swap| async move {
+            let t = Instant::now();
+            let (market, gave_symbol, got_symbol) = market(cg, &swap).await;
+            Card { swap, gave_symbol, got_symbol, market, tx_time: Duration::ZERO, price_time: t.elapsed() }
+        })
+        .buffered(5)
+        .collect()
+        .await;
+    Ok(Wallet { cards, scanned, fetch_time, price_time: start.elapsed() - fetch_time })
+}
+
+/// A receipt's bottom line in $: the swap against the market (zero at a fair price, since the
+/// difference can't be told from normal movement) minus the network fee. Same rule on every slip.
+pub fn total_usd(c: &Card, m: &Market) -> f64 {
+    let swap = if m.receipt.verdict == Verdict::WithinNoise { 0.0 } else { -m.receipt.cost_usd };
+    swap - m.sol_usd.map_or(0.0, |p| c.swap.fee_lamports as f64 / 1e9 * p)
+}
+
+pub struct Summary {
+    pub priced: usize,
+    pub worse: usize,
+    pub better: usize,
+    pub fair: usize,
+    /// Sum of each priced receipt's total, and that as a % of everything given (big swaps weigh more).
+    pub total_usd: f64,
+    pub total_pct: f64,
+    /// (index into the cards, its total $, its total %) for the swap that lost the most, if any lost.
+    pub costliest: Option<(usize, f64, f64)>,
+}
+
+pub fn summary(cards: &[Card]) -> Summary {
+    let mut s = Summary { priced: 0, worse: 0, better: 0, fair: 0, total_usd: 0.0, total_pct: 0.0, costliest: None };
+    let mut given = 0.0;
+    for (i, c) in cards.iter().enumerate() {
+        let Ok(m) = &c.market else { continue };
+        s.priced += 1;
+        match m.receipt.verdict {
+            Verdict::Cost => s.worse += 1,
+            Verdict::Better => s.better += 1,
+            Verdict::WithinNoise => s.fair += 1,
+        }
+        let t = total_usd(c, m);
+        s.total_usd += t;
+        given += m.receipt.gave_usd;
+        if t < 0.0 && s.costliest.is_none_or(|(_, worst, _)| t < worst) {
+            s.costliest = Some((i, t, t / m.receipt.gave_usd * 100.0));
+        }
+    }
+    if given > 0.0 {
+        s.total_pct = s.total_usd / given * 100.0;
+    }
+    s
 }
 
 async fn market(cg: &CoinGecko, swap: &tx::Swap) -> (Result<Market, String>, String, String) {
@@ -166,6 +261,35 @@ pub fn sig(x: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn card(cost_pct: f64, band_pct: f64, gave_usd: f64, sol_usd: Option<f64>) -> Card {
+        let swap = tx::parse(&std::fs::read_to_string("tests/fixtures/own1.json").unwrap()).unwrap().swap().unwrap();
+        let got_usd = gave_usd * (1.0 - cost_pct / 100.0);
+        let receipt = Receipt { gave_usd, got_usd, cost_usd: gave_usd - got_usd, cost_pct, band_pct, verdict: receipt::verdict(cost_pct, band_pct) };
+        let market = Market { receipt, lines: vec![], pools: vec![], step: Step::Second, age: 1, sol_usd, range: None };
+        Card { swap, gave_symbol: "SOL".into(), got_symbol: "USDC".into(), market: Ok(market), tx_time: Duration::ZERO, price_time: Duration::ZERO }
+    }
+
+    #[test]
+    fn wallet_total_adds_each_receipts_own_total() {
+        // own1's fee is 46,162 lamports; at $100/SOL that's $0.0046162 per swap.
+        let fee = 46_162.0 / 1e9 * 100.0;
+        let mut unpriced = card(0.0, 0.0, 0.0, None);
+        unpriced.market = Err("no price".into());
+        let cards = vec![
+            card(1.0, 0.1, 100.0, Some(100.0)),  // worse: -$1 - fee
+            card(-2.0, 0.5, 50.0, Some(100.0)),  // better: +$1 - fee
+            card(0.2, 0.5, 200.0, Some(100.0)),  // fair: counts only the fee
+            unpriced,
+        ];
+        let s = summary(&cards);
+        assert_eq!((s.priced, s.worse, s.better, s.fair), (3, 1, 1, 1));
+        assert!((s.total_usd - (-1.0 + 1.0 - 3.0 * fee)).abs() < 1e-9);
+        assert!((s.total_pct - s.total_usd / 350.0 * 100.0).abs() < 1e-9);
+        let (i, t, _) = s.costliest.unwrap();
+        assert_eq!(i, 0);
+        assert!((t - (-1.0 - fee)).abs() < 1e-9);
+    }
 
     #[test]
     fn symbols_come_from_the_pool_name() {

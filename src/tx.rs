@@ -187,6 +187,44 @@ pub fn parse(body: &str) -> Result<Tx, String> {
     })
 }
 
+/// Parse one `getTransactionsForAddress` page: the transactions and the token for the next
+/// page (None when there are no more).
+pub fn parse_page(body: &str) -> Result<(Vec<Tx>, Option<String>), String> {
+    #[derive(Deserialize)]
+    struct Page {
+        data: Vec<Tx>,
+        #[serde(rename = "paginationToken")]
+        pagination_token: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Resp {
+        result: Option<Page>,
+        error: Option<serde_json::Value>,
+    }
+    let r: Resp = serde_json::from_str(body).map_err(|e| {
+        eprintln!("rpc: unreadable wallet page: {e}");
+        "Got an unexpected answer from Solana. Try again in a moment.".to_string()
+    })?;
+    if let Some(e) = r.error {
+        eprintln!("rpc: wallet error {e}");
+        // -32601: method not found, i.e. the provider isn't Helius.
+        return Err(if e["code"].as_i64() == Some(-32601) {
+            "Wallet checks need a Helius connection, which isn't set up here. Single swaps still work.".into()
+        } else {
+            rpc_error(e["code"].as_i64().unwrap_or(0))
+        });
+    }
+    let page = r.result.ok_or("Got an unexpected answer from Solana. Try again in a moment.")?;
+    Ok((page.data, page.pagination_token))
+}
+
+impl Tx {
+    /// The transaction's fee payer and first signer: a wallet's own swaps are the ones it signed.
+    pub fn signer(&self) -> &str {
+        &self.transaction.message.account_keys[0]
+    }
+}
+
 /// Standard Solana RPC error codes, in plain words.
 fn rpc_error(code: i64) -> String {
     match code {
@@ -253,6 +291,21 @@ mod tests {
         assert!(err(-32015).contains("can't read yet"));
         assert!(parse(r#"{"jsonrpc":"2.0","id":1,"result":null}"#).err().unwrap().starts_with("Transaction not found"));
         assert!(!parse("<html>").err().unwrap().contains("html"));
+    }
+
+    #[test]
+    fn wallet_page_reads_transactions_and_the_next_page() {
+        let item = |n: &str| {
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("tests/fixtures/{n}.json")).unwrap()).unwrap();
+            v["result"].clone()
+        };
+        let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"data": [item("own1"), item("twoout")], "paginationToken": "400:7"}});
+        let (txs, next) = parse_page(&body.to_string()).unwrap();
+        assert_eq!((txs.len(), next.as_deref()), (2, Some("400:7")));
+        assert_eq!(txs[0].signer(), "J34btC5QhyEaqQ2UCK9VHQuXGapuvscjtXpLfbwibQRZ");
+        assert!(txs[0].swap().is_ok() && txs[1].swap().is_err());
+        let not_helius = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}"#;
+        assert!(parse_page(not_helius).err().unwrap().contains("Helius"));
     }
 
     // From the 4 Dec test set; amounts checked against Solscan.

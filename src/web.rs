@@ -80,8 +80,14 @@ async fn page(app: &App, input: Option<String>) -> Html<String> {
                     }
                 }
             }
-            Kind::Address => (pill("amber", "Wallet mode is coming: paste one swap's signature for now"), String::new(), empty_receipt(), String::new()),
-            Kind::Neither => (pill("red", "That isn't a Solana transaction signature"), String::new(), empty_receipt(), String::new()),
+            Kind::Address => {
+                let started = std::time::Instant::now();
+                match check::wallet(&app.http, &app.cg, &app.rpc_url, s).await {
+                    Err(e) => (pill("red", &esc(&clean(e, &app.secrets))), String::new(), empty_receipt(), String::new()),
+                    Ok(w) => wallet_page(s, scrub_wallet(w, &app.secrets), started.elapsed()),
+                }
+            }
+            Kind::Neither => (pill("red", "That isn't a Solana swap signature or wallet address"), String::new(), empty_receipt(), String::new()),
         },
     };
     Html(layout(input.as_deref().unwrap_or(""), &status, &steps, &receipt, &explain))
@@ -89,13 +95,25 @@ async fn page(app: &App, input: Option<String>) -> Html<String> {
 
 /// Safety net: errors shown to people never contain the RPC URL or a key, even if some
 /// library puts them in its error text (the RPC URL carries the provider key; seen 5 Dec).
-fn scrub(o: Outcome, secrets: &[String]) -> Outcome {
-    let clean = |mut s: String| {
-        for secret in secrets.iter().filter(|x| x.len() >= 8) {
-            s = s.replace(secret.as_str(), "[hidden]");
+fn clean(mut s: String, secrets: &[String]) -> String {
+    for secret in secrets.iter().filter(|x| x.len() >= 8) {
+        s = s.replace(secret.as_str(), "[hidden]");
+    }
+    s
+}
+
+/// Each wallet receipt gets the same safety net as a single check.
+fn scrub_wallet(mut w: check::Wallet, secrets: &[String]) -> check::Wallet {
+    for c in &mut w.cards {
+        if let Err(e) = &mut c.market {
+            *e = clean(std::mem::take(e), secrets);
         }
-        s
-    };
+    }
+    w
+}
+
+fn scrub(o: Outcome, secrets: &[String]) -> Outcome {
+    let clean = |s: String| clean(s, secrets);
     match o {
         Outcome::Error(e) => Outcome::Error(clean(e)),
         Outcome::NotSwap(e) => Outcome::NotSwap(clean(e)),
@@ -251,6 +269,88 @@ fn explain(outcome: &Outcome) -> String {
 }
 
 
+/// Wallet mode: a summary slip, then one receipt per swap, shown one at a time (‹ n / 20 ›).
+/// The left column's explanation follows the slide on screen.
+fn wallet_page(address: &str, w: check::Wallet, took: std::time::Duration) -> (String, String, String, String) {
+    let secs = |d: std::time::Duration| format!("{:.1}s", d.as_secs_f64());
+    let n = w.cards.len();
+    let since = &price::iso(price::HISTORY_START)[..10];
+    if n == 0 {
+        let slip = paper(&format!(
+            r#"<div class=row><span>WALLET {}</span></div><hr><div class=row><b>NO SWAPS FOUND</b></div><p class=note>None of the {} transactions this wallet made since {since} was a simple one-for-one swap it signed.</p><div class=stamp>NOTHING TO CHECK</div>"#,
+            short(address),
+            w.scanned
+        ));
+        let text = format!("No swaps since {since} · {}", secs(took));
+        return (pill("amber", &text), String::new(), slip, String::new());
+    }
+    let sum = check::summary(&w.cards);
+    let steps = format!(
+        r#"<ol class=steps><li class=ok><span>Read {} transactions from Solana</span><span class=dim>{}</span></li><li class="{}"><span>Priced {} of {n} swaps</span><span class=dim>{}</span></li><li class=ok><span>Added up the totals</span><span class=dim></span></li></ol>"#,
+        w.scanned,
+        secs(w.fetch_time),
+        if sum.priced > 0 { "ok" } else { "no" },
+        sum.priced,
+        secs(w.price_time)
+    );
+    let (mut slides, mut exps) = (String::new(), String::new());
+    slides += &format!(r#"<div class="slide on" data-i=0>{}</div>"#, summary_slip(address, &w, &sum));
+    exps += &format!(r#"<div class="exp on" data-i=0>{}</div>"#, summary_explain(&w, &sum));
+    for (i, card) in w.cards.into_iter().enumerate() {
+        let o = Outcome::Swap(card);
+        slides += &format!(r#"<div class=slide data-i={}>{}</div>"#, i + 1, render(&o));
+        exps += &format!(r#"<div class=exp data-i={}>{}</div>"#, i + 1, explain(&o));
+    }
+    let pager = format!(
+        r#"<nav class=pager data-n={n}><button type=button onclick="go(-1,1)" aria-label="Previous">‹</button><span class=count onclick="edit()" title="Type a swap number">Summary</span><span class=jump hidden><input inputmode=numeric aria-label="Go to swap number" onkeydown="jump(event)" onblur="done()"> / {n}</span><button type=button onclick="go(1,1)" aria-label="Next">›</button></nav>"#
+    );
+    let text = format!("{n} swaps found in {} transactions · {}", w.scanned, secs(took));
+    (pill("green", &text), steps + &exps, slides + &pager, String::new())
+}
+
+fn summary_slip(address: &str, w: &check::Wallet, s: &check::Summary) -> String {
+    let n = w.cards.len();
+    let day = |t: i64| price::iso(t)[..10].to_string();
+    let (newest, oldest) = (w.cards[0].swap.block_time, w.cards[n - 1].swap.block_time);
+    let mut h = format!(
+        r#"<div class=row><span>{} → {}</span></div><div class=row><span>WALLET {}</span><a href="https://solscan.io/account/{}" rel=noopener target=_blank>verify ↗</a></div><hr>"#,
+        day(oldest),
+        day(newest),
+        short(address),
+        esc(address)
+    );
+    h += &row("SWAPS CHECKED", &n.to_string(), "");
+    h += &row("PRICED", &format!("{} of {n}", s.priced), "");
+    h += &row("VERDICTS", &format!("{} worse · {} better · {} fair", s.worse, s.better, s.fair), "");
+    h += "<hr class=dash>";
+    match s.costliest {
+        Some((i, t, p)) => {
+            h += &format!(r##"<div class=row><span>COSTLIEST</span><span class=r>{} · {} <a href="#" onclick="return go({},0)">swap {} ›</a></span></div>"##, plus_usd(t), pct(p), i + 1, i + 1)
+        }
+        None => h += &row("COSTLIEST", "none lost money", ""),
+    }
+    h += "<hr>";
+    h += &format!(r#"<div class="row total"><b>TOTAL</b><b>{} · {}</b></div>"#, plus_usd(s.total_usd), pct(s.total_pct));
+    h += r#"<div class=stamp>WALLET SUMMARY</div><p class="note credit">Price data by <a href="https://www.coingecko.com" rel=noopener target=_blank>CoinGecko</a></p>"#;
+    paper(&h)
+}
+
+fn summary_explain(w: &check::Wallet, s: &check::Summary) -> String {
+    let n = w.cards.len();
+    let since = &price::iso(price::HISTORY_START)[..10];
+    let found = if n == check::WALLET_SWAPS { format!("the {n} most recent swaps") } else { format!("all {n} swaps") };
+    let unpriced = n - s.priced;
+    let missing = if unpriced > 0 { format!(" {unpriced} couldn't be priced (no recent market price), so they're left out of the total.") } else { String::new() };
+    format!(
+        "<details class=explain><summary>How this was worked out</summary><p>Slipcheck found {found} this wallet made since {since}, reading {} transactions. Each was checked exactly like a single swap.{missing}</p><p>The total adds up each swap's own total: what it got versus the market price the second before, minus its network fee. Fair-price swaps count only their fee. The % is that total out of everything the wallet gave, so bigger swaps weigh more.</p><p>Use ‹ › under the receipt, or the arrow keys, to see each swap. Wallet checks use Helius to find the transactions; single swaps work with any Solana provider.</p></details>",
+        w.scanned
+    )
+}
+
+fn short(s: &str) -> String {
+    if s.len() > 12 { format!("{}…{}", esc(&s[..5]), esc(&s[s.len() - 4..])) } else { esc(s) }
+}
+
 fn pill(colour: &str, text: &str) -> String {
     format!(r#"<p class="pill {colour}"><span class=dot></span>{text}</p>"#)
 }
@@ -320,8 +420,8 @@ fn market(c: &Card, m: &Market) -> String {
     h += &fee_row(&c.swap, m.sol_usd);
     h += "<hr>";
     match m.sol_usd {
-        Some(sol) => {
-            let total = swap_usd - c.swap.fee_lamports as f64 / 1e9 * sol;
+        Some(_) => {
+            let total = check::total_usd(c, m);
             h += &format!(r#"<div class="row total"><b>TOTAL</b><b>{} · {}</b></div>"#, plus_usd(total), pct(total / r.gave_usd * 100.0));
         }
         // No SOL price for the fee: the total can only be the swap part.
@@ -363,7 +463,7 @@ fn empty_receipt() -> String {
 <div class=row><span>MARKET PRICE</span><span>—</span></div><hr class=dash>
 <div class=row><span>SWAP VS MARKET</span><span>—</span></div><div class=row><span>NETWORK FEE</span><span>—</span></div><hr>
 <div class=row><b>TOTAL</b><span>—</span></div>
-<p class=note>Paste a swap's signature to print its receipt.</p>"#,
+<p class=note>Paste a swap's signature or a wallet address to print its receipt.</p>"#,
     )
 }
 
@@ -458,8 +558,8 @@ fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str) 
 <link href="https://fonts.googleapis.com/css2?family=Rethink+Sans:wght@400;500;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel=stylesheet>
 <link rel=icon href="{icon}"><style>{CSS}</style><script>{THEME_JS}</script></head><body><main>
 <div class=check>
-<header><div class=top><h1><a class=home href="/">{logo}<span class=word>slipcheck<span class=cursor>_</span></span></a></h1><button class=theme type=button onclick="flipTheme()" aria-label="Switch between light and dark">◐</button></div><p>What did that swap really cost you?</p><p class=what>Checks your swap against the market price the second before it, and tells you if you got a better, worse or fair price.</p></header>
-<form method=get action="/" onsubmit="return busy(this.sig.value)"><input name=sig value="{value}" placeholder="Paste a swap's transaction signature" autocomplete=off spellcheck=false aria-label="Transaction signature"><button>Check</button></form>
+<header><div class=top><h1><a class=home href="/">{logo}<span class=word>slipcheck<span class=cursor>_</span></span></a></h1><button class=theme type=button onclick="flipTheme()" aria-label="Switch between light and dark">◐</button></div><p class=what>Checks a swap, or a wallet's last 20, against the market price the second before, and tells you if you got a better, worse or fair price.</p></header>
+<form method=get action="/" onsubmit="return busy(this.sig.value)"><input name=sig value="{value}" placeholder="Paste a swap's signature or a wallet address" autocomplete=off spellcheck=false aria-label="Swap signature or wallet address"><button>Check</button></form>
 <p class=try>No signature? <a href="/?sig={EXAMPLE_SIG}" onclick="busy(1)">Review a $2 SOL → USDC Phantom swap</a></p>
 {status}
 </div>
@@ -483,9 +583,17 @@ function flipTheme(){var d=document.documentElement,dark=d.dataset.theme?d.datas
 d.dataset.theme=dark?'light':'dark';try{localStorage.setItem('theme',d.dataset.theme)}catch(e){}}\
 function busy(v){if(!String(v).trim())return true;var c=document.querySelector('.check'),p=c.querySelector('.pill'),m=document.querySelector('.more');\
 if(p)p.remove();if(m)m.style.display='none';document.querySelector('form button').disabled=true;\
-var r=document.createElement('div');r.className='run';r.innerHTML='<span class=spin></span><span>Checking the swap</span><span class=t>0.0s</span>';c.appendChild(r);\
+var r=document.createElement('div');r.className='run';r.innerHTML='<span class=spin></span><span>Checking the '+(String(v).trim().length<60?'wallet':'swap')+'</span><span class=t>0.0s</span>';c.appendChild(r);\
 var t0=Date.now();setInterval(function(){r.lastChild.textContent=((Date.now()-t0)/1000).toFixed(1)+'s'},100);return true}\
-addEventListener('pageshow',function(e){if(e.persisted)location.reload()});";
+addEventListener('pageshow',function(e){if(e.persisted)location.reload()});\
+document.documentElement.classList.add('js');var at=0;\
+function go(d,rel){var p=document.querySelector('.pager');if(!p)return false;var n=+p.dataset.n;at=rel?(at+d+n+1)%(n+1):d;\
+document.querySelectorAll('.slide,.exp').forEach(function(e){e.classList.toggle('on',+e.dataset.i===at)});\
+p.querySelector('.count').textContent=at?at+' / '+n:'Summary';return false}\
+function edit(){var j=document.querySelector('.jump'),i=j.firstChild;i.value=at||'';document.querySelector('.count').hidden=true;j.hidden=false;i.focus();i.select()}\
+function done(){document.querySelector('.count').hidden=false;document.querySelector('.jump').hidden=true}\
+function jump(e){var n=+document.querySelector('.pager').dataset.n,v=parseInt(e.target.value,10);if(e.key==='Enter'&&v>=0)go(Math.min(n,v),0);if(e.key==='Enter'||e.key==='Escape')e.target.blur()}\
+addEventListener('keydown',function(e){if(e.target.tagName==='INPUT')return;if(e.key==='ArrowRight')go(1,1);if(e.key==='ArrowLeft')go(-1,1)});";
 
 const CSS: &str = r#"
 :root{--bg:#f4f2ec;--text:#6e695f;--strong:#0a0a0a;--line:#e3dfd5;--field:#fbfaf6;--btn-bg:#0a0a0a;--btn-fg:#f3efe7;--slip-shadow:drop-shadow(0 2px 6px rgba(0,0,0,.12));--paper:#fbf8f1;--ink:#2b2a27;--dim:#8b877d;--cost:#b3261e;--better:#1f7a4d;--noise:#6b6b6b;--amber:#b7791f;--acc:#9945ff;--acc-text:#7c2fe0;--dots:rgba(0,0,0,.055)}
@@ -496,6 +604,11 @@ body{margin:0;background:radial-gradient(var(--dots) 1px,transparent 1.5px) 0 0/
 main{max-width:460px;margin:0 auto;padding:32px 16px 48px;display:grid;gap:0 48px;grid-template-areas:"check" "slip" "more" "foot"}
 .check{grid-area:check}.slip{grid-area:slip}.more{grid-area:more}footer{grid-area:foot}
 @media (min-width:900px){main{max-width:960px;padding-top:64px;grid-template-columns:1fr 440px;grid-template-rows:auto 1fr auto;grid-template-areas:"check slip" "more slip" "foot foot";align-items:start}}
+.js .slide:not(.on),.js .exp:not(.on){display:none}
+.pager{display:flex;justify-content:center;align-items:center;gap:16px;margin-top:14px;font-size:14px;color:var(--strong)}
+.pager button{padding:6px 14px;border:1px solid var(--line);border-radius:6px;background:var(--field);color:var(--strong);font-size:16px;line-height:1}
+.count,.jump{min-width:72px;text-align:center;font-variant-numeric:tabular-nums}.count{cursor:text}
+.jump input{width:3.2em;padding:3px 4px;border:1px solid var(--acc);border-radius:6px;background:var(--field);color:var(--strong);font:inherit;text-align:center;outline:none}
 .steps{list-style:none;margin:16px 0;padding:0;font-size:14px}
 .steps li{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--line)}
 .steps li::before{content:"✓";color:#1f9d55;margin-right:8px}
@@ -516,7 +629,7 @@ header h1{margin:0;color:var(--strong);font-size:32px;font-weight:700;display:fl
 .theme{padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--field);color:var(--strong);font-size:16px;line-height:1}
 .paper-mark{display:block;width:22px;height:22px;margin:0 auto 6px}
 header p{margin:4px 0 24px}
-header p:has(+ .what){margin-bottom:8px}.what{font-size:13px;max-width:460px}
+.what{max-width:460px}
 form{display:flex;gap:8px;margin-bottom:16px}
 input{flex:1;min-width:0;padding:11px 16px;border:1px solid var(--line);border-radius:6px;background:var(--field);color:var(--strong);font:inherit;font-size:14px}
 button{padding:11px 20px;border:0;border-radius:6px;background:var(--btn-bg);color:var(--btn-fg);font:inherit;font-size:14px;font-weight:500;cursor:pointer}
