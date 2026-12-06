@@ -75,8 +75,23 @@ pub struct Swap {
     pub gave: Leg,
     pub got: Leg,
     pub fee_lamports: u64,
+    /// Signatures on the transaction: each costs the fixed base fee.
+    pub signatures: u64,
     /// Refundable deposit for token accounts opened (+) or closed (-) by this transaction.
     pub rent_lamports: i128,
+}
+
+/// Solana's base fee: a fixed 5,000 lamports per signature. The rest of the fee is the priority fee.
+pub const BASE_FEE_PER_SIGNATURE: u64 = 5_000;
+
+impl Swap {
+    pub fn base_fee(&self) -> u64 {
+        (self.signatures * BASE_FEE_PER_SIGNATURE).min(self.fee_lamports)
+    }
+
+    pub fn priority_fee(&self) -> u64 {
+        self.fee_lamports - self.base_fee()
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -158,6 +173,7 @@ impl Tx {
                 gave: out[0].clone(),
                 got: inc[0].clone(),
                 fee_lamports: m.fee,
+                signatures: self.transaction.signatures.len() as u64,
                 rent_lamports: rent,
             }),
             (o, 0) => Err(NotSwap::OnlyOut(o)),
@@ -274,6 +290,8 @@ mod tests {
         assert_eq!((s.gave.mint.as_str(), s.gave.raw), (WSOL, 29_904_258));
         assert_eq!(s.got.raw, 1_983_228);
         assert_eq!((s.fee_lamports, s.rent_lamports), (46_162, 0));
+        // Two signatures (the wallet and a co-signer): 10,000 base, the rest priority.
+        assert_eq!((s.base_fee(), s.priority_fee()), (10_000, 36_162));
     }
 
     #[test]

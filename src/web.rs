@@ -245,26 +245,23 @@ fn explain(outcome: &Outcome) -> String {
     // Sizes only (both positive), so "more" and "less" read naturally; the words carry direction.
     let (off, moved) = (r.cost_pct.abs(), r.band_pct);
     let compare = format!("Your swap was {off:.2}% off the market price, {} than the {moved:.2}% the price moved", if r.verdict == Verdict::WithinNoise { "less" } else { "more" });
-    let fee_usd = m.sol_usd.map(|p| c.swap.fee_lamports as f64 / 1e9 * p);
     let verdict = match r.verdict {
         Verdict::Cost => format!("{compare}, so you got a <b>worse price than the market</b>."),
         Verdict::Better => format!("{compare}, so you got a <b>better price than the market</b>."),
-        Verdict::WithinNoise => match fee_usd {
-            Some(f) => format!("{compare}, so it counts as <b>a fair price</b>, and you only paid the network fee ({}).", usd(f)),
-            None => format!("{compare}, so it counts as <b>a fair price</b>, and you only paid the network fee."),
-        },
+        Verdict::WithinNoise => format!("{compare}, so it counts as <b>a fair price</b>."),
     };
-    // 3: the total, so the slip's big number has an explanation (not needed at market price:
-    // the sentence above already says it's the fee alone).
-    let total = match (&r.verdict, fee_usd) {
-        (Verdict::WithinNoise, _) | (_, None) => String::new(),
-        (_, Some(f)) => {
-            let t = -r.cost_usd - f;
-            let way = if t < 0.0 { "less" } else { "more" };
-            format!("</p><p>In total, with the network fee, you got {} {way} than it was worth (<b>{}</b>).", usd(t.abs()), pct(t / r.gave_usd * 100.0))
-        }
+    // 3: the fees, apart from the swap: they pay for using Solana, not for the trade.
+    let s = &c.swap;
+    let fees = match (check::fee_usd(s.base_fee(), m.sol_usd), check::fee_usd(s.priority_fee(), m.sol_usd)) {
+        // No combined figure: two rounded parts wouldn't always add up to a rounded sum.
+        (Some(base), Some(prio)) if s.priority_fee() > 0 => format!(
+            "</p><p>Separately, the network charged a {} base fee, fixed by Solana per signature, and a {} priority fee, usually set by your wallet or app to land the swap faster. Fees are shown on their own, not counted against the swap.",
+            usd(base), usd(prio)
+        ),
+        (Some(base), _) => format!("</p><p>Separately, the network charged a {} base fee to process the transaction, fixed by Solana per signature. Fees are shown on their own, not counted against the swap.", usd(base)),
+        _ => String::new(),
     };
-    let p = format!("{first}</p><p>{range} {verdict}{total}");
+    let p = format!("{first}</p><p>{range} {verdict}{fees}");
     format!("<details class=explain><summary>How this was worked out</summary><p>{p}</p></details>")
 }
 
@@ -328,7 +325,9 @@ fn summary_slip(address: &str, w: &check::Wallet, s: &check::Summary) -> String 
         h += &format!(r##"<div class=row><span>COSTLIEST</span><span class=r>{} · {} <a href="#" onclick="return go({},0)">swap {} ›</a></span></div>"##, plus_usd(t), pct(p), i + 1, i + 1)
     }
     h += "<hr>";
-    h += &format!(r#"<div class="row total"><b>TOTAL</b><b>{} · {}</b></div>"#, plus_usd(s.total_usd), pct(s.total_pct));
+    h += &format!(r#"<div class="row total"><b>TOTAL VS MARKET</b><b>{} · {}</b></div>"#, plus_usd(s.total_usd), pct(s.total_pct));
+    h += "<hr class=dash>";
+    h += &row("NETWORK FEES", &format!("−{}", usd(s.fees_usd)), "");
     h += r#"<div class=stamp>WALLET SUMMARY</div><p class="note credit">Price data by <a href="https://www.coingecko.com" rel=noopener target=_blank>CoinGecko</a></p>"#;
     paper(&h)
 }
@@ -340,7 +339,7 @@ fn summary_explain(w: &check::Wallet, s: &check::Summary) -> String {
     let unpriced = n - s.priced;
     let missing = if unpriced > 0 { format!(" {unpriced} couldn't be priced (no recent market price), so they're left out of the total.") } else { String::new() };
     format!(
-        "<details class=explain><summary>How this was worked out</summary><p>Slipcheck found {found} this wallet made since {since}, reading {} transactions. Each was checked exactly like a single swap.{missing}</p><p>The total adds up each swap's own total: what it got versus the market price the second before, minus its network fee. Fair-price swaps count only their fee. The % is that total out of everything the wallet gave, so bigger swaps weigh more.</p><p>Use ‹ › under the receipt, or the arrow keys, to see each swap. Wallet checks use Helius to find the transactions; single swaps work with any Solana provider.</p></details>",
+        "<details class=explain><summary>How this was worked out</summary><p>Slipcheck found {found} this wallet made since {since}, reading {} transactions. Each was checked exactly like a single swap.{missing}</p><p>The total adds up what each swap got versus the market price the second before. Fair-price swaps count as zero. The % is that total out of everything the wallet gave, so bigger swaps weigh more. Network fees (base and priority) are added up on their own, not counted against the swaps.</p><p>Use ‹ › under the receipt, or the arrow keys, to see each swap. Wallet checks use Helius to find the transactions; single swaps work with any Solana provider.</p></details>",
         w.scanned
     )
 }
@@ -384,8 +383,7 @@ fn receipt(c: &Card) -> String {
             // The detail (pools tried, API replies) is for the log, not for people.
             eprintln!("price: {e}");
             h += r#"<div class=row><b>NO RECENT MARKET PRICE</b></div><p class=note>None of these tokens' pools traded close enough to the swap to give a fair market price, so it can't be checked. If the swap is only minutes old, try again shortly.</p>"#;
-            h += &fee_row(s, c.sol_usd);
-            h += &deposit_row(s);
+            h += &fee_rows(s, c.sol_usd);
             h += r#"<div class=stamp>NOT CHECKED</div>"#;
         }
     }
@@ -407,25 +405,13 @@ fn market(c: &Card, m: &Market) -> String {
             esc(address)
         );
     }
-    h += "<hr class=dash>";
-    // A small sum, like a shop receipt: the swap against the market, plus the network fee,
-    // gives the total. A difference inside the market's own movement isn't counted as real,
-    // so the swap reads "at market" and the total is the fee alone.
-    let at_market = r.verdict == Verdict::WithinNoise;
-    let swap_usd = if at_market { 0.0 } else { -r.cost_usd };
-    let swap_value = if at_market { "at market".to_string() } else { format!("{} · {}", plus_usd(swap_usd), pct(-r.cost_pct)) };
-    h += &format!(r#"<div class=row><span>SWAP VS MARKET</span><span class=r>{swap_value}</span></div>"#);
-    h += &fee_row(&c.swap, m.sol_usd);
+    // The bottom line is the trade alone. A difference inside the market's own movement isn't
+    // counted as real, so it reads "at market". Fees follow, grouped, as information.
     h += "<hr>";
-    match m.sol_usd {
-        Some(_) => {
-            let total = check::total_usd(c, m);
-            h += &format!(r#"<div class="row total"><b>TOTAL</b><b>{} · {}</b></div>"#, plus_usd(total), pct(total / r.gave_usd * 100.0));
-        }
-        // No SOL price for the fee: the total can only be the swap part.
-        None => h += &format!(r#"<div class="row total"><b>TOTAL, BEFORE FEE</b><b>{swap_value}</b></div>"#),
-    }
-    h += &deposit_row(&c.swap);
+    let swap_value = if r.verdict == Verdict::WithinNoise { "at market".to_string() } else { format!("{} · {}", plus_usd(check::total_usd(m)), pct(-r.cost_pct)) };
+    h += &format!(r#"<div class="row total"><b>SWAP VS MARKET</b><b>{swap_value}</b></div>"#);
+    h += "<hr class=dash>";
+    h += &fee_rows(&c.swap, m.sol_usd);
     let (class, stamp) = match r.verdict {
         Verdict::Cost => ("cost", "WORSE THAN MARKET"),
         Verdict::Better => ("better", "BETTER THAN MARKET"),
@@ -438,15 +424,22 @@ fn lamports_sol(lamports: f64) -> String {
     format!("{} SOL", trim(&format!("{:.9}", lamports / 1e9)))
 }
 
-/// Signed like the rest of the receipt: the fee leaves the wallet.
-fn fee_row(s: &tx::Swap, sol_usd: Option<f64>) -> String {
-    let fee = s.fee_lamports as f64;
-    row("NETWORK FEE", &format!("−{}", lamports_sol(fee)), &sol_usd.map(|p| usd(-fee / 1e9 * p)).unwrap_or_default())
-}
-
-/// Only when the swap opened a token account; it comes back when the account is closed.
-fn deposit_row(s: &tx::Swap) -> String {
-    if s.rent_lamports > 0 { row("REFUNDABLE DEPOSIT", &lamports_sol(s.rent_lamports as f64), "") } else { String::new() }
+/// Fees and the deposit, grouped: in $ when SOL's price is known, else in SOL. Fees are signed
+/// (they leave the wallet); the deposit isn't (it comes back when the account is closed).
+fn fee_rows(s: &tx::Swap, sol_usd: Option<f64>) -> String {
+    let money = |lamports: u64| match check::fee_usd(lamports, sol_usd) {
+        Some(x) => usd(x),
+        None => lamports_sol(lamports as f64),
+    };
+    let mut h = row("NETWORK FEE", &format!("−{}", money(s.base_fee())), "");
+    if s.priority_fee() > 0 {
+        h += &row("PRIORITY FEE", &format!("−{}", money(s.priority_fee())), "");
+    }
+    // Only when the swap opened a token account.
+    if s.rent_lamports > 0 {
+        h += &row("REFUNDABLE DEPOSIT", &money(s.rent_lamports as u64), "");
+    }
+    h
 }
 
 fn row(label: &str, value: &str, sub: &str) -> String {

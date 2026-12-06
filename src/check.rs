@@ -117,11 +117,16 @@ pub async fn wallet(http: &reqwest::Client, cg: &CoinGecko, rpc_url: &str, addre
     Ok(Wallet { cards, scanned, fetch_time, price_time: start.elapsed() - fetch_time })
 }
 
-/// A receipt's bottom line in $: the swap against the market (zero at a fair price, since the
-/// difference can't be told from normal movement) minus the network fee. Same rule on every slip.
-pub fn total_usd(c: &Card, m: &Market) -> f64 {
-    let swap = if m.receipt.verdict == Verdict::WithinNoise { 0.0 } else { -m.receipt.cost_usd };
-    swap - m.sol_usd.map_or(0.0, |p| c.swap.fee_lamports as f64 / 1e9 * p)
+/// A receipt's bottom line in $: the swap against the market, zero at a fair price (the
+/// difference can't be told from normal movement). Fees are shown apart, never added in: they
+/// pay for using Solana, not for the trade, and the app usually sets the priority part.
+pub fn total_usd(m: &Market) -> f64 {
+    if m.receipt.verdict == Verdict::WithinNoise { 0.0 } else { -m.receipt.cost_usd }
+}
+
+/// A fee in lamports as $, when SOL's price is known.
+pub fn fee_usd(lamports: u64, sol_usd: Option<f64>) -> Option<f64> {
+    sol_usd.map(|p| lamports as f64 / 1e9 * p)
 }
 
 pub struct Summary {
@@ -132,14 +137,17 @@ pub struct Summary {
     /// Sum of each priced receipt's total, and that as a % of everything given (big swaps weigh more).
     pub total_usd: f64,
     pub total_pct: f64,
+    /// Network fees of every swap whose SOL price is known, in $ (shown apart from the total).
+    pub fees_usd: f64,
     /// (index into the cards, its total $, its total %) for the worse-than-market swap that lost the most, if any.
     pub costliest: Option<(usize, f64, f64)>,
 }
 
 pub fn summary(cards: &[Card]) -> Summary {
-    let mut s = Summary { priced: 0, worse: 0, better: 0, fair: 0, total_usd: 0.0, total_pct: 0.0, costliest: None };
+    let mut s = Summary { priced: 0, worse: 0, better: 0, fair: 0, total_usd: 0.0, total_pct: 0.0, fees_usd: 0.0, costliest: None };
     let mut given = 0.0;
     for (i, c) in cards.iter().enumerate() {
+        s.fees_usd += fee_usd(c.swap.fee_lamports, c.sol_usd).unwrap_or(0.0);
         let Ok(m) = &c.market else { continue };
         s.priced += 1;
         match m.receipt.verdict {
@@ -147,7 +155,7 @@ pub fn summary(cards: &[Card]) -> Summary {
             Verdict::Better => s.better += 1,
             Verdict::WithinNoise => s.fair += 1,
         }
-        let t = total_usd(c, m);
+        let t = total_usd(m);
         s.total_usd += t;
         given += m.receipt.gave_usd;
         if m.receipt.verdict == Verdict::Cost && s.costliest.is_none_or(|(_, worst, _)| t < worst) {
@@ -282,23 +290,24 @@ mod tests {
 
     #[test]
     fn wallet_total_adds_each_receipts_own_total() {
-        // own1's fee is 46,162 lamports; at $100/SOL that's $0.0046162 per swap.
+        // own1's fee is 46,162 lamports; at $100/SOL that's $0.0046162 per swap, shown apart.
         let fee = 46_162.0 / 1e9 * 100.0;
         let mut unpriced = card(0.0, 0.0, 0.0, None);
         unpriced.market = Err("no price".into());
         let cards = vec![
             card(1.0, 0.1, 100.0, Some(100.0)),  // worse: -$1 - fee
             card(-2.0, 0.5, 50.0, Some(100.0)),  // better: +$1 - fee
-            card(0.2, 0.5, 200.0, Some(100.0)),  // fair: counts only the fee
+            card(0.2, 0.5, 200.0, Some(100.0)),  // fair: counts as zero
             unpriced,
         ];
         let s = summary(&cards);
         assert_eq!((s.priced, s.worse, s.better, s.fair), (3, 1, 1, 1));
-        assert!((s.total_usd - (-1.0 + 1.0 - 3.0 * fee)).abs() < 1e-9);
+        assert!(s.total_usd.abs() < 1e-9); // -$1 + $1 + 0: fees never added in
+        assert!((s.fees_usd - 3.0 * fee).abs() < 1e-9); // the unpriced card has no SOL price
         assert!((s.total_pct - s.total_usd / 350.0 * 100.0).abs() < 1e-9);
         let (i, t, _) = s.costliest.unwrap();
         assert_eq!(i, 0);
-        assert!((t - (-1.0 - fee)).abs() < 1e-9);
+        assert!((t + 1.0).abs() < 1e-9);
     }
 
     #[test]
