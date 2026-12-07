@@ -198,7 +198,7 @@ fn steps(outcome: &Outcome, took: std::time::Duration) -> String {
 }
 
 fn steps_cached() -> String {
-    r#"<ol class=steps><li class=ok><span>Checked before: served instantly</span><span class=dim>0.0s</span></li></ol>"#.to_string()
+    r#"<ol class=steps><li class=ok><span>Checked before, served instantly</span><span class=dim>0.0s</span></li></ol>"#.to_string()
 }
 
 /// The receipt's maths in plain words, with its own numbers.
@@ -241,7 +241,7 @@ fn explain(outcome: &Outcome) -> String {
             let (lo, hi) = (check::sig(low), check::sig(high));
             // A quiet pool can show one price for the whole window: say it stayed, not "between X and X".
             if lo == hi {
-                format!("In the {window} before your swap, the price didn't move: 1 {} stayed at {lo} {} (<b>{:.2}%</b>).", esc(one), esc(other), r.band_pct)
+                format!("In the {window} before your swap, the price didn't move, and 1 {} stayed at {lo} {} (<b>{:.2}%</b>).", esc(one), esc(other), r.band_pct)
             } else {
                 format!("In the {window} before your swap, the price of 1 {} moved between {lo} and {hi} {} (<b>{:.2}%</b>).", esc(one), esc(other), r.band_pct)
             }
@@ -594,7 +594,8 @@ fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str) 
     format!(
         r#"<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Slipcheck — what did that swap really cost you?</title>
-<meta name=description content="Paste a Solana swap and get a receipt: what you gave, what you got, and what it cost versus the market price just before it.">
+<meta name=description content="Paste a Solana swap and get a receipt showing what you gave, what you got, and what it cost versus the market price just before it.">
+<meta name=format-detection content="telephone=no">
 <link rel=preconnect href="https://fonts.googleapis.com"><link rel=preconnect href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Rethink+Sans:wght@400;500;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel=stylesheet>
 <link rel=icon href="{icon}"><style>{CSS}</style><script>{THEME_JS}</script></head><body><main>
