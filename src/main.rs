@@ -39,8 +39,14 @@ async fn main() {
 fn print(outcome: Outcome, arg: &str) {
     let c = match outcome {
         Outcome::Swap(c) => c,
-        Outcome::NotSwap(reason) => return println!("{}: {reason}", short(arg)),
-        Outcome::Error(e) => return println!("{}: {e}", short(arg)),
+        Outcome::NotSwap(reason) => {
+            println!("{}: {reason}", short(arg));
+            return println!("RESULT\t{arg}\tnot_swap\t{}", reason.replace(['\t', '\n'], " "));
+        }
+        Outcome::Error(e) => {
+            println!("{}: {e}", short(arg));
+            return println!("RESULT\t{arg}\terror\t{}", e.replace(['\t', '\n'], " "));
+        }
     };
     let s = &c.swap;
     println!("swap  {}", short(&s.signature));
@@ -59,6 +65,22 @@ fn print(outcome: Outcome, arg: &str) {
         Err(e) => println!("price {e}"),
     }
     println!("time  tx {:?} · prices {:?}", c.tx_time, c.price_time);
+    result(&c, arg);
+}
+
+/// One tab-separated line per check, for scripts that run many (the test set). The
+/// difference is signed from the swapper's side: minus = got less than market.
+fn result(c: &check::Card, arg: &str) {
+    let s = &c.swap;
+    let (verdict, diff, range, age, step) = match &c.market {
+        Ok(m) => (format!("{:?}", m.receipt.verdict), format!("{:.4}", -m.receipt.cost_pct), format!("{:.4}", m.receipt.band_pct), m.age.to_string(), format!("{:?}", m.step)),
+        Err(e) => (if e.contains("CoinGecko unreachable") { "PricesDown" } else { "Unpriced" }.to_string(), String::new(), String::new(), String::new(), String::new()),
+    };
+    println!(
+        "RESULT\t{arg}\tswap\t{verdict}\t{diff}\t{range}\t{age}\t{step}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        s.signature, c.gave_symbol, s.gave.ui(), s.gave.mint, c.got_symbol, s.got.ui(), s.got.mint,
+        s.base_fee(), s.priority_fee(), s.rent_lamports, c.tx_time.as_millis(), c.price_time.as_millis()
+    );
 }
 
 fn short(sig: &str) -> String {
