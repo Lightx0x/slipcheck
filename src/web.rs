@@ -460,7 +460,7 @@ fn empty_receipt() -> String {
 <div class=row><span>YOU GAVE</span><span>—</span></div><div class=row><span>YOU GOT</span><span>—</span></div><hr class=dash>
 <div class=row><span>MARKET PRICE</span><span>—</span></div><hr>
 <div class=row><b>SWAP VS MARKET</b><span>—</span></div><hr class=dash>
-<div class=row><span>NETWORK FEE</span><span>—</span></div><div class=row><span>PRIORITY FEE</span><span>—</span></div>
+<div class=row><span>NETWORK FEE</span><span>—</span></div><div class=row><span>PRIORITY FEE</span><span>—</span></div><hr class=dash>
 <p class=note>Paste a signature or a wallet address to print its receipt.</p>"#,
     )
 }
@@ -556,7 +556,7 @@ fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str) 
 <link href="https://fonts.googleapis.com/css2?family=Rethink+Sans:wght@400;500;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel=stylesheet>
 <link rel=icon href="{icon}"><style>{CSS}</style><script>{THEME_JS}</script></head><body><main>
 <div class=check>
-<header><div class=top><h1><a class=home href="/">{logo}<span class=word>slipcheck<span class=cursor>_</span></span></a></h1><button class=theme type=button onclick="flipTheme()" aria-label="Switch between light and dark">◐</button></div><p class=what>Checks if your swap got a better, worse or fair price than the market.</p></header>
+<header><div class=top><h1><a class=home href="/">{logo}<span class=word>slipcheck<span class=cursor>_</span></span></a></h1><button class=theme type=button onclick="flipTheme()" aria-label="Switch between light and dark"><svg width=16 height=16 viewBox="0 0 16 16" aria-hidden=true><circle cx=8 cy=8 r=6.5 fill=none stroke=currentColor stroke-width=1.5 /><path d="M8 1.5a6.5 6.5 0 0 0 0 13z" fill=currentColor /></svg></button></div><p class=what>Checks if your swap got a better, worse or fair price than the market.</p></header>
 <form method=get action="/" onsubmit="return busy(this.sig.value)"><input name=sig value="{value}" placeholder="Paste a signature or a wallet address" autocomplete=off spellcheck=false aria-label="Signature or wallet address"><button>Check</button></form>
 <p class=try>No signature? <a href="/?sig={EXAMPLE_SIG}" onclick="busy(1)">Review a $2 SOL → USDC Phantom swap</a></p>
 {status}
@@ -594,14 +594,14 @@ function jump(e){var n=+document.querySelector('.pager').dataset.n,v=parseInt(e.
 addEventListener('keydown',function(e){if(e.target.tagName==='INPUT')return;if(e.key==='ArrowRight')go(1,1);if(e.key==='ArrowLeft')go(-1,1)});";
 
 const CSS: &str = r#"
-:root{--bg:#f4f2ec;--text:#6e695f;--strong:#0a0a0a;--line:#e3dfd5;--field:#fbfaf6;--btn-bg:#0a0a0a;--btn-fg:#f3efe7;--slip-shadow:drop-shadow(0 2px 6px rgba(0,0,0,.12));--paper:#fbf8f1;--ink:#2b2a27;--dim:#8b877d;--cost:#b3261e;--better:#1f7a4d;--noise:#6b6b6b;--amber:#b7791f;--acc:#9945ff;--acc-text:#7c2fe0;--dots:rgba(0,0,0,.055)}
+:root{--bg:#f4f2ec;--text:#6e695f;--strong:#0a0a0a;--line:#e3dfd5;--field:#fbfaf6;--btn-bg:#0a0a0a;--btn-fg:#f3efe7;--slip-shadow:drop-shadow(0 2px 6px rgba(0,0,0,.12));--paper:#fbf8f1;--ink:#2b2a27;--dim:#6e6a61;--cost:#b3261e;--better:#1f7a4d;--noise:#6b6b6b;--amber:#b7791f;--acc:#9945ff;--acc-text:#7c2fe0;--dots:rgba(0,0,0,.055)}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#0a0a0a;--text:#a39e94;--strong:#f3efe7;--line:#262626;--field:#121212;--btn-bg:#f2f1e9;--btn-fg:#0a0a0a;--slip-shadow:drop-shadow(0 24px 40px rgba(0,0,0,.6));--acc-text:#a65cff;--dots:rgba(255,255,255,.045)}}
 :root[data-theme=dark]{--bg:#0a0a0a;--text:#a39e94;--strong:#f3efe7;--line:#262626;--field:#121212;--btn-bg:#f2f1e9;--btn-fg:#0a0a0a;--slip-shadow:drop-shadow(0 24px 40px rgba(0,0,0,.6));--acc-text:#a65cff;--dots:rgba(255,255,255,.045)}
 *{box-sizing:border-box}
 body{margin:0;background:radial-gradient(var(--dots) 1px,transparent 1.5px) 0 0/22px 22px,var(--bg);color:var(--text);font:16px/1.5 "Rethink Sans",system-ui,sans-serif}
 main{max-width:460px;margin:0 auto;padding:32px 16px 48px;display:grid;gap:0 48px;grid-template-areas:"check" "slip" "more" "foot"}
 .check{grid-area:check}.slip{grid-area:slip}.more{grid-area:more}footer{grid-area:foot}
-@media (min-width:900px){main{max-width:960px;padding-top:64px;grid-template-columns:1fr 440px;grid-template-rows:auto 1fr auto;grid-template-areas:"check slip" "more slip" "foot foot";align-items:start}}
+@media (min-width:900px){main{max-width:960px;padding-top:64px;grid-template-columns:1fr 440px;grid-template-rows:auto 1fr auto;grid-template-areas:"check slip" "more slip" "foot foot";align-items:start}.more>.steps:first-child{margin-top:0}}
 .js .slide:not(.on),.js .exp:not(.on){display:none}
 .pager{display:flex;justify-content:center;align-items:center;gap:16px;margin-top:14px;font-size:14px;color:var(--strong)}
 .pager button{padding:6px 14px;border:1px solid var(--line);border-radius:6px;background:var(--field);color:var(--strong);font-size:16px;line-height:1}
@@ -624,7 +624,7 @@ header h1{margin:0;color:var(--strong);font-size:32px;font-weight:700;display:fl
 .try{margin:-4px 0 16px;font-size:13px}
 .try a{color:var(--acc-text)}
 .top{display:flex;align-items:center;justify-content:space-between}
-.theme{padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--field);color:var(--strong);font-size:16px;line-height:1}
+.theme{display:grid;place-items:center;width:34px;height:34px;padding:0;border:1px solid var(--line);border-radius:6px;background:var(--field);color:var(--strong)}
 .paper-mark{display:block;width:22px;height:22px;margin:0 auto 6px}
 header p{margin:4px 0 24px}
 .what{max-width:460px}
@@ -651,7 +651,7 @@ button:disabled{cursor:wait}
 .row i{font-style:normal;color:var(--dim);margin-left:6px}
 .paper a{color:var(--ink)}
 .dim,.note{color:var(--dim)}
-.note{margin:4px 0;font-size:11px}
+.note{margin:4px 0;font-size:12px}
 .credit{margin-top:20px;text-align:center}
 @media (max-width:480px){.paper{font-size:12px;padding:18px 14px 36px}}
 hr{border:0;border-top:1px solid var(--ink);margin:9px 0}
