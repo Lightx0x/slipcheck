@@ -169,6 +169,7 @@ fn base58_len(s: &str) -> Option<usize> {
 fn status(outcome: &Outcome) -> (&'static str, &'static str) {
     match outcome {
         Outcome::Swap(Card { market: Ok(_), .. }) => ("green", "Receipt printed"),
+        Outcome::Swap(Card { market: Err(e), .. }) if price_down(e) => ("amber", "Prices unavailable"),
         Outcome::Swap(_) => ("amber", "No recent market price"),
         Outcome::NotSwap(_) => ("amber", "Not a swap"),
         Outcome::Error(_) => ("red", "Couldn't read that transaction"),
@@ -304,8 +305,10 @@ fn wallet_page(address: &str, w: check::Wallet, took: std::time::Duration) -> (S
     let pager = format!(
         r#"<nav class=pager data-n={n}><button type=button onclick="go(-1,1)" aria-label="Previous">‹</button><span class=count onclick="edit()" title="Type a swap number">Summary</span><span class=jump hidden><input inputmode=numeric aria-label="Go to swap number" onkeydown="jump(event)" onblur="done()"> / {n}</span><button type=button onclick="go(1,1)" aria-label="Next">›</button></nav>"#
     );
-    let text = format!("{n} swaps found in {} transactions · {}", w.scanned, secs(took));
-    (pill("green", &text), steps + &exps, slides + &pager, String::new())
+    // Green only when every swap was priced; otherwise amber, saying how many were.
+    let (colour, priced) = if sum.priced == n { ("green", String::new()) } else { ("amber", format!(" · {} priced", sum.priced)) };
+    let text = format!("{n} swaps found in {} transactions{priced} · {}", w.scanned, secs(took));
+    (pill(colour, &text), steps + &exps, slides + &pager, String::new())
 }
 
 fn summary_slip(address: &str, w: &check::Wallet, s: &check::Summary) -> String {
@@ -328,9 +331,12 @@ fn summary_slip(address: &str, w: &check::Wallet, s: &check::Summary) -> String 
         h += &format!(r##"<div class=row><span>COSTLIEST</span><span class=r>{} · {} <a href="#" onclick="return go({},0)">swap {} ›</a></span></div>"##, plus_usd(t), pct(p), i + 1, i + 1)
     }
     h += "<hr>";
-    h += &format!(r#"<div class="row total"><b>TOTAL VS MARKET</b><b>{} · {}</b></div>"#, plus_usd(s.total_usd), pct(s.total_pct));
+    // Nothing priced means nothing to add up: a dash, not a confident $0.0000.
+    let total = if s.priced == 0 { "—".to_string() } else { format!("{} · {}", plus_usd(s.total_usd), pct(s.total_pct)) };
+    h += &format!(r#"<div class="row total"><b>TOTAL VS MARKET</b><b>{total}</b></div>"#);
     h += "<hr class=dash>";
-    h += &row("NETWORK FEES", &format!("−{}", usd(s.fees_usd)), "");
+    let fees = if w.cards.iter().any(|c| c.sol_usd.is_some()) { format!("−{}", usd(s.fees_usd)) } else { "—".to_string() };
+    h += &row("NETWORK FEES", &fees, "");
     h += r#"<div class=stamp>WALLET SUMMARY</div><p class="note credit">Price data by <a href="https://www.coingecko.com" rel=noopener target=_blank>CoinGecko</a></p>"#;
     paper(&h)
 }
@@ -340,15 +346,22 @@ fn summary_explain(w: &check::Wallet, s: &check::Summary) -> String {
     let since = &price::iso(price::HISTORY_START)[..10];
     let found = if n == check::WALLET_SWAPS { format!("the {n} most recent swaps") } else if n == 1 { "1 swap".to_string() } else { format!("{n} swaps") };
     let unpriced = n - s.priced;
+    let why = if w.cards.iter().any(|c| c.market.as_ref().is_err_and(|e| price_down(e))) { "the price data couldn't be reached; try again in a moment" } else { "no recent market price" };
     let missing = match unpriced {
         0 => String::new(),
-        1 => " 1 couldn't be priced (no recent market price), so it's left out of the total.".to_string(),
-        k => format!(" {k} couldn't be priced (no recent market price), so they're left out of the total."),
+        1 => format!(" 1 couldn't be priced ({why}), so it's left out of the total."),
+        k => format!(" {k} couldn't be priced ({why}), so they're left out of the total."),
     };
     format!(
         "<details class=explain><summary>How this was worked out</summary><p>Slipcheck found {found} made since {since}, reading {} transactions.{missing}</p><p>The total adds up what each swap got versus the market price the second before. Fair-price swaps count as zero.</p><p>The % is that total out of everything the wallet gave, so bigger swaps weigh more. Network fees (base and priority) are added up on their own, not counted against the swaps.</p><p>Use ‹ › under the receipt, or the arrow keys, to see each swap.</p></details>",
         w.scanned
     )
+}
+
+/// A failure on the price service's side (no connection, rate limit, server error), not a
+/// missing price: worth trying again. Such results are never cached (see `is_final`).
+fn price_down(e: &str) -> bool {
+    ["CoinGecko unreachable", "unreadable CoinGecko", "CoinGecko 429", "CoinGecko 5"].iter().any(|p| e.contains(p))
 }
 
 fn short(s: &str) -> String {
@@ -389,7 +402,11 @@ fn receipt(c: &Card) -> String {
         Err(e) => {
             // The detail (pools tried, API replies) is for the log, not for people.
             eprintln!("price: {e}");
-            h += r#"<div class=row><b>NO RECENT MARKET PRICE</b></div><p class=note>None of these tokens' pools traded close enough to the swap to give a fair market price, so it can't be checked. If the swap is only minutes old, try again shortly.</p>"#;
+            h += if price_down(e) {
+                r#"<div class=row><b>PRICES UNAVAILABLE</b></div><p class=note>The price data couldn't be reached just now, so this swap can't be checked yet. Try again in a moment.</p>"#
+            } else {
+                r#"<div class=row><b>NO RECENT MARKET PRICE</b></div><p class=note>None of these tokens' pools traded close enough to the swap to give a fair market price, so it can't be checked. If the swap is only minutes old, try again shortly.</p>"#
+            };
             h += &fee_rows(s, c.sol_usd);
             h += r#"<div class=stamp>NOT CHECKED</div>"#;
         }
@@ -668,6 +685,15 @@ footer a{color:inherit}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_service_failures_ask_to_try_again() {
+        assert!(price_down("no recent price before the swap for X (CoinGecko unreachable: error sending request)"));
+        assert!(price_down("CoinGecko 429 Too Many Requests: {}"));
+        assert!(price_down("CoinGecko 503 Service Unavailable: {}"));
+        assert!(!price_down("no recent price before the swap for X (Warren / SOL second: no candle)"));
+        assert!(!price_down("CoinGecko 404 Not Found: {}"));
+    }
 
     #[test]
     fn amounts_are_exact() {
