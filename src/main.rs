@@ -74,7 +74,18 @@ fn result(c: &check::Card, arg: &str) {
     let s = &c.swap;
     let (verdict, diff, range, age, step) = match &c.market {
         Ok(m) => (format!("{:?}", m.receipt.verdict), format!("{:.4}", -m.receipt.cost_pct), format!("{:.4}", m.receipt.band_pct), m.age.to_string(), format!("{:?}", m.step)),
-        Err(e) => (if e.contains("CoinGecko unreachable") { "PricesDown" } else { "Unpriced" }.to_string(), String::new(), String::new(), String::new(), String::new()),
+        Err(e) => {
+            let kind = if e.contains("CoinGecko unreachable") {
+                "PricesDown"
+            } else if e.starts_with(check::TOO_SMALL) {
+                "TooSmall"
+            } else if e.starts_with(check::NOT_ONE_SWAP) {
+                "NotOneSwap"
+            } else {
+                "Unpriced"
+            };
+            (kind.to_string(), String::new(), String::new(), String::new(), String::new())
+        }
     };
     println!(
         "RESULT\t{arg}\tswap\t{verdict}\t{diff}\t{range}\t{age}\t{step}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",

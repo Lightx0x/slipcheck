@@ -189,7 +189,7 @@ async fn market(cg: &CoinGecko, swap: &tx::Swap) -> (Result<Market, String>, Opt
                 receipt,
             };
             let sol_usd = m.sol_usd;
-            return (Ok(m), sol_usd, gave_symbol, got_symbol);
+            return (plausible(m), sol_usd, gave_symbol, got_symbol);
         }
     }
     // Otherwise: each token's USD price from its own best pool.
@@ -226,7 +226,27 @@ async fn market(cg: &CoinGecko, swap: &tx::Swap) -> (Result<Market, String>, Opt
         receipt,
     };
     let sol_usd = m.sol_usd;
-    (Ok(m), sol_usd, gave_symbol, got_symbol)
+    (plausible(m), sol_usd, gave_symbol, got_symbol)
+}
+
+/// Start of the reason when a swap is too small for its result to mean anything.
+pub const TOO_SMALL: &str = "too small to check";
+/// Start of the reason when the result is too far from the market to be one real swap.
+pub const NOT_ONE_SWAP: &str = "doesn't look like one swap";
+
+/// No verdict for results that can't be a real swap's. Under $0.01 given, a tip of a few
+/// thousand lamports or one unit of rounding outweighs the swap. Beyond ±50% of the market
+/// price a second before, no real swap gets double or loses half: Slipcheck has misread the
+/// transaction (a bot's loop, a tip taken for the price) or the price is wrong.
+fn plausible(m: Market) -> Result<Market, String> {
+    let r = &m.receipt;
+    if r.gave_usd < 0.01 {
+        Err(format!("{TOO_SMALL}: worth ${:.6} at market", r.gave_usd))
+    } else if r.cost_pct.abs() > 50.0 {
+        Err(format!("{NOT_ONE_SWAP}: {:+.2}% from the market price", -r.cost_pct))
+    } else {
+        Ok(m)
+    }
 }
 
 /// SOL's price just before the swap when neither leg is SOL (e.g. USDC -> JUP), so the network
@@ -286,6 +306,16 @@ mod tests {
         let receipt = Receipt { gave_usd, got_usd, cost_usd: gave_usd - got_usd, cost_pct, band_pct, verdict: receipt::verdict(cost_pct, band_pct) };
         let market = Market { receipt, lines: vec![], pools: vec![], step: Step::Second, age: 1, sol_usd, range: None };
         Card { swap, gave_symbol: "SOL".into(), got_symbol: "USDC".into(), sol_usd, market: Ok(market), tx_time: Duration::ZERO, price_time: Duration::ZERO }
+    }
+
+    #[test]
+    fn dust_and_impossible_results_get_no_verdict() {
+        let check = |cost, gave| plausible(card(cost, 0.1, gave, None).market.unwrap()).map(|_| ()).map_err(|e| e[..10].to_string());
+        assert!(check(0.86, 2.0).is_ok()); // a Phantom swap
+        assert!(check(-45.0, 2.0).is_ok()); // far off, but possible
+        assert!(check(-387.0, 0.058).unwrap_err().starts_with("doesn't lo")); // a tip read as the price
+        assert!(check(61.7, 2.0).unwrap_err().starts_with("doesn't lo"));
+        assert!(check(0.5, 0.009).unwrap_err().starts_with("too small"));
     }
 
     #[test]

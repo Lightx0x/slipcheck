@@ -77,7 +77,9 @@ pub struct Swap {
     pub fee_lamports: u64,
     /// Signatures on the transaction: each costs the fixed base fee.
     pub signatures: u64,
-    /// Refundable deposit for token accounts opened (+) or closed (-) by this transaction.
+    /// Deposit for accounts this transaction opened (+), or refunded for the wallet's token
+    /// accounts it closed (-). Some deposits come back (a token account can be closed), some
+    /// may not (an account a program opened for the wallet); none is part of the swap.
     pub rent_lamports: i128,
 }
 
@@ -139,7 +141,7 @@ impl Tx {
         };
         let (pre, post) = (owned(&m.pre_token_balances), owned(&m.post_token_balances));
 
-        // Net change per mint, plus rent paid (account opened) or refunded (closed).
+        // Net change per mint, plus the refund for the wallet's token accounts closed here.
         let mut delta: BTreeMap<String, (i128, u8)> = BTreeMap::new();
         let mut rent: i128 = 0;
         for i in pre.keys().chain(post.keys()).collect::<std::collections::BTreeSet<_>>() {
@@ -147,13 +149,24 @@ impl Tx {
             let before = pre.get(i).map_or(0, |b| b.1) as i128;
             let after = post.get(i).map_or(0, |b| b.1) as i128;
             delta.entry(mint.clone()).or_insert((0, dec)).0 += after - before;
-            let wrapped = |amt: i128| if mint == WSOL { amt } else { 0 };
-            match (pre.contains_key(i), post.contains_key(i)) {
-                (false, true) => rent += m.post_balances[*i] as i128 - wrapped(after),
-                (true, false) => rent -= m.pre_balances[*i] as i128 - wrapped(before),
-                _ => {}
+            if pre.contains_key(i) && !post.contains_key(i) {
+                rent -= m.pre_balances[*i] as i128 - if mint == WSOL { before } else { 0 };
             }
         }
+        // SOL that opened a new account (empty before, funded after) is a deposit, not part of
+        // the swap: the wallet's own token accounts, a recipient's account, or an account a
+        // program opens for the wallet. Wrapped SOL held in a new account is trade, not deposit.
+        let wrapped_after = |i: usize| -> i128 {
+            m.post_token_balances.iter().find(|b| b.account_index == i && b.mint == WSOL).map_or(0, |b| b.ui_token_amount.amount.parse().unwrap_or(0))
+        };
+        let opened: i128 = (1..m.pre_balances.len().min(m.post_balances.len()))
+            .filter(|&i| m.pre_balances[i] == 0 && m.post_balances[i] > 0)
+            .map(|i| m.post_balances[i] as i128 - wrapped_after(i))
+            .sum();
+        // Only what the wallet itself paid: a new account funded from elsewhere (a swap's
+        // output sent to a fresh address) is no deposit of this wallet's.
+        let paid = (m.pre_balances[0] as i128 - m.post_balances[0] as i128 - m.fee as i128).max(0);
+        rent += opened.min(paid);
 
         // Native SOL: add back the fee and the rent, then merge into wrapped SOL.
         let native = m.post_balances[0] as i128 - m.pre_balances[0] as i128 + m.fee as i128 + rent;
@@ -272,8 +285,9 @@ mod tests {
 
     #[test]
     fn usdc_sent_out_with_recipient_account_rent_is_not_a_swap() {
-        // Legacy tx: all USDC sent out, plus SOL paid to open the recipient's token account.
-        assert_eq!(fixture("twoout").swap().unwrap_err(), NotSwap::OnlyOut(2));
+        // Legacy tx: all USDC sent out, plus SOL paid to open the recipient's token account,
+        // which is a deposit, not a trade: only the USDC leaves.
+        assert_eq!(fixture("twoout").swap().unwrap_err(), NotSwap::OnlyOut(1));
     }
 
     #[test]

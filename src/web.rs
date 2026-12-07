@@ -170,6 +170,8 @@ fn status(outcome: &Outcome) -> (&'static str, &'static str) {
     match outcome {
         Outcome::Swap(Card { market: Ok(_), .. }) => ("green", "Receipt printed"),
         Outcome::Swap(Card { market: Err(e), .. }) if price_down(e) => ("amber", "Prices unavailable"),
+        Outcome::Swap(Card { market: Err(e), .. }) if e.starts_with(check::TOO_SMALL) => ("amber", "Too small to check"),
+        Outcome::Swap(Card { market: Err(e), .. }) if e.starts_with(check::NOT_ONE_SWAP) => ("amber", "Not checked"),
         Outcome::Swap(_) => ("amber", "No recent market price"),
         Outcome::NotSwap(_) => ("amber", "Not a swap"),
         Outcome::Error(_) => ("red", "Couldn't read that transaction"),
@@ -346,7 +348,13 @@ fn summary_explain(w: &check::Wallet, s: &check::Summary) -> String {
     let since = &price::iso(price::HISTORY_START)[..10];
     let found = if n == check::WALLET_SWAPS { format!("the {n} most recent swaps") } else if n == 1 { "1 swap".to_string() } else { format!("{n} swaps") };
     let unpriced = n - s.priced;
-    let why = if w.cards.iter().any(|c| c.market.as_ref().is_err_and(|e| price_down(e))) { "the price data couldn't be reached; try again in a moment" } else { "no recent market price" };
+    // Each reason once, in a fixed order.
+    let reasons: Vec<&str> = w.cards.iter().filter_map(|c| c.market.as_ref().err().map(|e| unpriced_reason(e))).collect();
+    let why = ["the price data couldn't be reached; try again in a moment", "no recent market price", "too small to check", "not one clear swap"]
+        .into_iter()
+        .filter(|r| reasons.contains(r))
+        .collect::<Vec<_>>()
+        .join("; ");
     let missing = match unpriced {
         0 => String::new(),
         1 => format!(" 1 couldn't be priced ({why}), so it's left out of the total."),
@@ -362,6 +370,19 @@ fn summary_explain(w: &check::Wallet, s: &check::Summary) -> String {
 /// missing price: worth trying again. Such results are never cached (see `is_final`).
 fn price_down(e: &str) -> bool {
     ["CoinGecko unreachable", "unreadable CoinGecko", "CoinGecko 429", "CoinGecko 5"].iter().any(|p| e.contains(p))
+}
+
+/// The plain reason a swap has no verdict, for the wallet explanation.
+fn unpriced_reason(e: &str) -> &'static str {
+    if price_down(e) {
+        "the price data couldn't be reached; try again in a moment"
+    } else if e.starts_with(check::TOO_SMALL) {
+        "too small to check"
+    } else if e.starts_with(check::NOT_ONE_SWAP) {
+        "not one clear swap"
+    } else {
+        "no recent market price"
+    }
 }
 
 fn short(s: &str) -> String {
@@ -404,6 +425,10 @@ fn receipt(c: &Card) -> String {
             eprintln!("price: {e}");
             h += if price_down(e) {
                 r#"<div class=row><b>PRICES UNAVAILABLE</b></div><p class=note>The price data couldn't be reached just now, so this swap can't be checked yet. Try again in a moment.</p>"#
+            } else if e.starts_with(check::TOO_SMALL) {
+                r#"<div class=row><b>TOO SMALL TO CHECK</b></div><p class=note>This swap was worth less than $0.01. At that size a tiny tip or one unit of rounding outweighs the swap itself, so no verdict is given.</p>"#
+            } else if e.starts_with(check::NOT_ONE_SWAP) {
+                r#"<div class=row><b>NOT ONE CLEAR SWAP</b></div><p class=note>The result is more than 50% away from the market price, which no real swap gets. Usually only part of the trade passed through this wallet (a bot's loop, or a tip read as the price), so no verdict is given.</p>"#
             } else {
                 r#"<div class=row><b>NO RECENT MARKET PRICE</b></div><p class=note>None of these tokens' pools traded close enough to the swap to give a fair market price, so it can't be checked. If the swap is only minutes old, try again shortly.</p>"#
             };
@@ -449,7 +474,8 @@ fn lamports_sol(lamports: f64) -> String {
 }
 
 /// Fees and the deposit, grouped: in $ when SOL's price is known, else in SOL. Fees are signed
-/// (they leave the wallet); the deposit isn't (it comes back when the account is closed).
+/// (they leave the wallet); the deposit isn't (it opened accounts, and a token account's comes
+/// back when it's closed).
 fn fee_rows(s: &tx::Swap, sol_usd: Option<f64>) -> String {
     let money = |lamports: u64| match check::fee_usd(lamports, sol_usd) {
         Some(x) => usd(x),
@@ -461,7 +487,7 @@ fn fee_rows(s: &tx::Swap, sol_usd: Option<f64>) -> String {
     }
     // Only when the swap opened a token account.
     if s.rent_lamports > 0 {
-        h += &row("REFUNDABLE DEPOSIT", &money(s.rent_lamports as u64), "");
+        h += &row("ACCOUNT DEPOSIT", &money(s.rent_lamports as u64), "");
     }
     h
 }
