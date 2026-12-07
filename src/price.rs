@@ -1,5 +1,6 @@
 //! Market prices from CoinGecko's on-chain data: pick a pool, read its candles.
 
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -187,9 +188,16 @@ impl CoinGecko {
                 Err(e) => tried.push(e),
             }
         }
-        for pool in self.pools(mint, ts).await?.into_iter().take(3) {
+        // The top 3 pools are asked at the same time, and their answers read in rank order: the
+        // best-ranked pool with a recent price wins (the same result as asking them in turn), and
+        // the rest are dropped unanswered once it has, so no one waits on a slower pool.
+        let asks = self.pools(mint, ts).await?.into_iter().take(3).map(|pool| {
             let side = pool.side;
-            match self.reference_in(pool, side, "usd", ts, &BOTH).await {
+            self.reference_in(pool, side, "usd", ts, &BOTH)
+        });
+        let mut answers = futures_util::stream::iter(asks).buffered(3);
+        while let Some(result) = answers.next().await {
+            match result {
                 Ok(r) => return Ok(r),
                 Err(e) => tried.push(e),
             }

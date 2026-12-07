@@ -111,7 +111,7 @@ pub async fn wallet(http: &reqwest::Client, cg: &CoinGecko, rpc_url: &str, addre
             let (market, sol_usd, gave_symbol, got_symbol) = market(cg, &swap).await;
             Card { swap, gave_symbol, got_symbol, market, sol_usd, tx_time: Duration::ZERO, price_time: t.elapsed() }
         })
-        .buffered(5)
+        .buffered(WALLET_SWAPS)
         .collect()
         .await;
     Ok(Wallet { cards, scanned, fetch_time, price_time: start.elapsed() - fetch_time })
