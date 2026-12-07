@@ -235,10 +235,13 @@ fn explain(outcome: &Outcome) -> String {
             // Say it in the direction where one token buys more than one of the other:
             // "1 SOL traded between 288.513 and 290.123 JUP", not "0.00344682 and 0.00346605 SOL".
             let (one, (low, high), other) = if *high < 1.0 { (quote, (1.0 / high, 1.0 / low), base) } else { (base, (*low, *high), quote) };
-            format!(
-                "In the {window} before your swap, the price of 1 {} moved between {} and {} {} (<b>{:.2}%</b>).",
-                esc(one), check::sig(low), check::sig(high), esc(other), r.band_pct
-            )
+            let (lo, hi) = (check::sig(low), check::sig(high));
+            // A quiet pool can show one price for the whole window: say it stayed, not "between X and X".
+            if lo == hi {
+                format!("In the {window} before your swap, the price didn't move: 1 {} stayed at {lo} {} (<b>{:.2}%</b>).", esc(one), esc(other), r.band_pct)
+            } else {
+                format!("In the {window} before your swap, the price of 1 {} moved between {lo} and {hi} {} (<b>{:.2}%</b>).", esc(one), esc(other), r.band_pct)
+            }
         }
         None => format!("In the {window} before your swap, the price moved by <b>{:.2}%</b>.", r.band_pct),
     };
@@ -335,11 +338,15 @@ fn summary_slip(address: &str, w: &check::Wallet, s: &check::Summary) -> String 
 fn summary_explain(w: &check::Wallet, s: &check::Summary) -> String {
     let n = w.cards.len();
     let since = &price::iso(price::HISTORY_START)[..10];
-    let found = if n == check::WALLET_SWAPS { format!("the {n} most recent swaps") } else { format!("all {n} swaps") };
+    let found = if n == check::WALLET_SWAPS { format!("the {n} most recent swaps") } else if n == 1 { "1 swap".to_string() } else { format!("{n} swaps") };
     let unpriced = n - s.priced;
-    let missing = if unpriced > 0 { format!(" {unpriced} couldn't be priced (no recent market price), so they're left out of the total.") } else { String::new() };
+    let missing = match unpriced {
+        0 => String::new(),
+        1 => " 1 couldn't be priced (no recent market price), so it's left out of the total.".to_string(),
+        k => format!(" {k} couldn't be priced (no recent market price), so they're left out of the total."),
+    };
     format!(
-        "<details class=explain><summary>How this was worked out</summary><p>Slipcheck found {found} this wallet made since {since}, reading {} transactions. Each was checked exactly like a single swap.{missing}</p><p>The total adds up what each swap got versus the market price the second before. Fair-price swaps count as zero. The % is that total out of everything the wallet gave, so bigger swaps weigh more. Network fees (base and priority) are added up on their own, not counted against the swaps.</p><p>Use ‹ › under the receipt, or the arrow keys, to see each swap. Wallet checks use Helius to find the transactions; single swaps work with any Solana provider.</p></details>",
+        "<details class=explain><summary>How this was worked out</summary><p>Slipcheck found {found} made since {since}, reading {} transactions.{missing}</p><p>The total adds up what each swap got versus the market price the second before. Fair-price swaps count as zero.</p><p>The % is that total out of everything the wallet gave, so bigger swaps weigh more. Network fees (base and priority) are added up on their own, not counted against the swaps.</p><p>Use ‹ › under the receipt, or the arrow keys, to see each swap.</p></details>",
         w.scanned
     )
 }
@@ -451,10 +458,10 @@ fn empty_receipt() -> String {
     paper(
         r#"<div class=row><span>SWAP</span><span>—</span></div><hr>
 <div class=row><span>YOU GAVE</span><span>—</span></div><div class=row><span>YOU GOT</span><span>—</span></div><hr class=dash>
-<div class=row><span>MARKET PRICE</span><span>—</span></div><hr class=dash>
-<div class=row><span>SWAP VS MARKET</span><span>—</span></div><div class=row><span>NETWORK FEE</span><span>—</span></div><hr>
-<div class=row><b>TOTAL</b><span>—</span></div>
-<p class=note>Paste a swap's signature or a wallet address to print its receipt.</p>"#,
+<div class=row><span>MARKET PRICE</span><span>—</span></div><hr>
+<div class=row><b>SWAP VS MARKET</b><span>—</span></div><hr class=dash>
+<div class=row><span>NETWORK FEE</span><span>—</span></div><div class=row><span>PRIORITY FEE</span><span>—</span></div>
+<p class=note>Paste a signature or a wallet address to print its receipt.</p>"#,
     )
 }
 
@@ -550,7 +557,7 @@ fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str) 
 <link rel=icon href="{icon}"><style>{CSS}</style><script>{THEME_JS}</script></head><body><main>
 <div class=check>
 <header><div class=top><h1><a class=home href="/">{logo}<span class=word>slipcheck<span class=cursor>_</span></span></a></h1><button class=theme type=button onclick="flipTheme()" aria-label="Switch between light and dark">◐</button></div><p class=what>Checks if your swap got a better, worse or fair price than the market.</p></header>
-<form method=get action="/" onsubmit="return busy(this.sig.value)"><input name=sig value="{value}" placeholder="Paste a swap's signature or a wallet address" autocomplete=off spellcheck=false aria-label="Swap signature or wallet address"><button>Check</button></form>
+<form method=get action="/" onsubmit="return busy(this.sig.value)"><input name=sig value="{value}" placeholder="Paste a signature or a wallet address" autocomplete=off spellcheck=false aria-label="Signature or wallet address"><button>Check</button></form>
 <p class=try>No signature? <a href="/?sig={EXAMPLE_SIG}" onclick="busy(1)">Review a $2 SOL → USDC Phantom swap</a></p>
 {status}
 </div>
@@ -625,6 +632,8 @@ form{display:flex;gap:8px;margin-bottom:16px}
 input{flex:1;min-width:0;padding:11px 16px;border:1px solid var(--line);border-radius:6px;background:var(--field);color:var(--strong);font:inherit;font-size:14px}
 button{padding:11px 20px;border:0;border-radius:6px;background:var(--btn-bg);color:var(--btn-fg);font:inherit;font-size:14px;font-weight:500;cursor:pointer}
 input:focus{outline:2px solid var(--acc);outline-offset:1px}
+@media(max-width:430px){input{padding:11px 12px}input::placeholder{font-size:13px}}
+@media(max-width:380px){input::placeholder{font-size:12px}}
 .pill{display:inline-flex;align-items:center;gap:8px;margin:0 0 16px;padding:6px 12px;border:1px solid var(--line);background:var(--field);border-radius:6px;font-size:14px;color:var(--strong)}
 .pill .dim{color:var(--text)}
 .dot{width:8px;height:8px;border-radius:50%;background:currentColor}
