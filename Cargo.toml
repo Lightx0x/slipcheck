@@ -2,6 +2,7 @@
 name = "slipcheck"
 version = "0.1.0"
 edition = "2024"
+description = "Execution-quality receipts for Solana swaps"
 
 [dependencies]
 axum = "0.8.9"
