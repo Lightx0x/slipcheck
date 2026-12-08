@@ -44,7 +44,13 @@ pub struct Params {
 const EXAMPLE_SIG: &str = "2vFnooFRaNm9bZa3iNuyuMcc7BNfXXMu752RiL2BwsYtEuPh7hvmJhf8i2c7YenTTtwQCgRLatcetk6PL8S1A6gr";
 
 pub fn router(app: Arc<App>) -> Router {
-    Router::new().route("/", get(home)).with_state(app)
+    Router::new().route("/", get(home)).route("/og.png", get(og_image)).with_state(app)
+}
+
+/// The image link previews show (X, Discord, WhatsApp…): the example receipt, 1200×630.
+async fn og_image() -> impl axum::response::IntoResponse {
+    const OG_PNG: &[u8] = include_bytes!("../assets/og.png");
+    ([("content-type", "image/png"), ("cache-control", "public, max-age=86400")], OG_PNG)
 }
 
 async fn home(State(app): State<Arc<App>>, Query(p): Query<Params>) -> Html<String> {
@@ -596,6 +602,16 @@ fn layout(input: &str, status: &str, steps: &str, receipt: &str, explain: &str) 
 <title>Slipcheck — what did that swap really cost you?</title>
 <meta name=description content="Paste a Solana swap and get a receipt showing what you gave, what you got, and what it cost versus the market price just before it.">
 <meta name=format-detection content="telephone=no">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Slipcheck">
+<meta property="og:url" content="https://slipcheck.fyi/">
+<meta property="og:title" content="Slipcheck — what did that swap really cost you?">
+<meta property="og:description" content="Paste a Solana swap and see whether you got a better, worse or fair price than the market just before it.">
+<meta property="og:image" content="https://slipcheck.fyi/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A Slipcheck receipt for a $2 SOL to USDC swap in Phantom, 0.86% worse than the market">
+<meta name="twitter:card" content="summary_large_image">
 <link rel=preconnect href="https://fonts.googleapis.com"><link rel=preconnect href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Rethink+Sans:wght@400;500;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel=stylesheet>
 <link rel=icon href="{icon}"><style>{CSS}</style><script>{THEME_JS}</script></head><body><main>
