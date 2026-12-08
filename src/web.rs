@@ -278,7 +278,7 @@ fn explain(outcome: &Outcome) -> String {
 }
 
 
-/// Wallet mode: a summary slip, then one receipt per swap, shown one at a time (‹ n / 20 ›).
+/// Wallet mode: a summary slip, then one receipt per swap, shown one at a time (‹ n / 5 ›).
 /// The left column's explanation follows the slide on screen.
 fn wallet_page(address: &str, w: check::Wallet, took: std::time::Duration) -> (String, String, String, String) {
     let secs = |d: std::time::Duration| format!("{:.1}s", d.as_secs_f64());

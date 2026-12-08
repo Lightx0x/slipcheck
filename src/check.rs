@@ -8,7 +8,7 @@ use futures_util::StreamExt;
 use std::time::{Duration, Instant};
 
 /// Wallet mode: the most recent swaps it checks, and how many pages of history it reads.
-pub const WALLET_SWAPS: usize = 20;
+pub const WALLET_SWAPS: usize = 5;
 const WALLET_PAGES: usize = 3;
 
 pub enum Outcome {
