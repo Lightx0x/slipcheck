@@ -15,7 +15,7 @@
 
 - **Read-only.** Paste a signature or a wallet. Nothing to connect or sign.
 - **Each swap is looked up once.** Anyone who checks it after gets the receipt instantly.
-- **Wallet mode.** A wallet's last 20 swaps, with a summary on top.
+- **Wallet mode.** A wallet's last 5 swaps, with a summary on top.
 - **Every number can be checked.** Each receipt links to the transaction and the pool it was priced from.
 
 <p align="center">
@@ -24,11 +24,14 @@
   <img alt="Wallet mode, a summary of a wallet's swaps" src="docs/wallet-mobile.png" width="260">
 </p>
 
-## Why I built it
+## Why Slipcheck
 
-Slipcheck started as a rough idea from brainstorming simple, useful Solana builds. Explorers tell you what happened in a swap, but not how well it went or what it cost you on top (platform fees, priority fees, account rent), unless you dig on-chain yourself.
+Explorers tell you what happened in a swap, but not how well it went or what it cost you on top (platform fees, priority fees, account rent).
+An idea that first came up in earlier brainstorming sessions ended up matching an example in the [CoinGecko Long Tail hackathon's Trading & Financial Markets track](https://superteam.fun/earn/listing/long-tail-trading-and-financial-markets-with-coingecko-data).
 
-The Trading & Financial Markets track lists as an example "Execution-quality report. For a wallet's swaps, compare each fill with the market price at that moment and total the hidden cost of slippage. Data: wallet trades, pool trades, OHLCV." That was close to what I had drafted, so the real question was whether a usable product could be built in two weeks.
+<p align="center">
+  <img alt="The track's example idea, an execution-quality report for a wallet's swaps" src="docs/coingecko-longtail-example.png" width="640">
+</p>
 
 - **Each fill against the market at that moment.** Every swap is measured against the last market price before it, from second-by-second candles.
 - **The hidden cost, totalled.** The wallet summary adds it up. Fees nobody mentioned show up on their own (Phantom's 0.85%, a trading bot's 10%).
@@ -41,16 +44,16 @@ The Trading & Financial Markets track lists as an example "Execution-quality rep
 3. **Within the range** → **fair price.** Can't be told apart from normal movement.
 4. **Beyond the range** → **worse** or **better than market**, by its sign.
 
-The range is a margin of error, like ±1 cm on a ruler, so it has no direction.
+The range works as a margin of error. It's the market's own movement in those 15 seconds, measured fresh for every swap, so it has no direction.
 
-**A receipt shows** what you gave and got, the market price and its pool, the swap against the market in $ and %, and the network and priority fees. Fees are shown apart, because they pay for using Solana, not for the trade. SOL paid to open a new account is a deposit, not a cost.
+**A receipt shows** what you gave and got, the market price and its pool, the swap against the market in $ and %, and the network and priority fees.
 
 **Example.** The [$2 SOL → USDC swap made in Phantom](https://slipcheck.fyi/?sig=2vFnooFRaNm9bZa3iNuyuMcc7BNfXXMu752RiL2BwsYtEuPh7hvmJhf8i2c7YenTTtwQCgRLatcetk6PL8S1A6gr) comes out **0.86% worse than the market**. Phantom states a 0.85% swap fee. Slipcheck wasn't told about it.
 
 ### How Solana is used
 
-- **One swap.** `getTransaction` on any Solana RPC. The signer's SOL and token balances before and after, plus the fee. A swap is exactly one asset out and one in; anything else is explained, not priced.
-- **A wallet.** Helius's `getTransactionsForAddress`, newest first, successful only, from 1 May 2026, reading up to 300 transactions to find 20 swaps the wallet signed.
+- **One swap.** `getTransaction` on any Solana RPC. The signer's SOL and token balances before and after, plus the fee. A swap is exactly one asset out and one in. Anything else is explained and not priced.
+- **A wallet.** Helius's `getTransactionsForAddress`, newest first, successful only, from 1 May 2026, reading up to 300 transactions to find the last 5 swaps the wallet signed.
 - Nothing is ever signed or sent.
 
 ### How the CoinGecko API is used
@@ -63,9 +66,9 @@ Every price comes from CoinGecko's on-chain API, credited on each receipt. Its s
 
 ## How it was tested
 
-Choosing which pool to trust took the most work. On-chain markets include wash-traded pools with millions in "volume" and almost no liquidity, and thin pools with stale prices. Deciding from on-chain data alone what counts as a swap took days of iterating.
+Choosing which pool to trust took the most work. On-chain markets include wash-traded pools with millions in "volume" and almost no liquidity, and thin pools with stale prices.
 
-The first full run was wildly off. One transfer read as +369 billion %, and dust swaps as up to 700% better than market. Each case was traced by hand to a real cause. Bots move their trade through accounts the wallet doesn't own, tips to landing services were read as the price, and deposits for new accounts were counted as cost. Every fix came from what a swap physically is, never from tuning the numbers.
+The first full run was wildly off. One transfer read as +369 billion %, and dust swaps as up to 700% better than market. Each case was traced to a real cause. Bots move their trade through accounts the wallet doesn't own, tips to landing services were read as the price, and deposits for new accounts were counted as cost. Every fix came from what a swap physically is, never from tuning the numbers.
 
 The rules were built on about 25 earlier swaps, then frozen and tested on 97 real transactions they had never seen. That's 10 swaps each from Jupiter, Phantom, Orca, Raydium (AMM, CPMM, CLMM), Meteora DLMM and a USDC/USDT pool, 7 large swaps, and 10 transactions that aren't swaps.
 
@@ -75,18 +78,18 @@ The rules were built on about 25 earlier swaps, then frozen and tested on 97 rea
 | Phantom's stated 0.85% fee               | Measured **0.86%** (median of 7 swaps)              |
 | A fee Slipcheck didn't know about        | A trading bot's **10%** fee caught                  |
 | Big swaps on busy pools                  | Fair price, as expected                             |
-| Bot transactions                         | Most refused; 2 of 87 still read as small swaps     |
+| Bot transactions                         | Most refused. 2 of 87 still read as small swaps     |
 | Can price movement alone fake a verdict? | About **1 moment in 20**, always tiny (around 0.1%) |
 
 For the last row, at 500 random moments with no swap on the SOL/USDC pool, the price's own movement cleared the range 26 times, and only just. Phantom's fee is about 10 times the usual range, so results that size aren't in doubt.
 
 ## Speed
 
-| Check                   | Time                                           |
-| ----------------------- | ---------------------------------------------- |
-| One swap, first check   | about 2 s                                      |
-| A wallet's 20 swaps     | depends on its tokens; the page shows the time |
-| Anything checked before | instant                                        |
+| Check                   | Time                                   |
+| ----------------------- | -------------------------------------- |
+| One swap, first check   | about 2 s                              |
+| A wallet's last 5 swaps | a few seconds, depending on its tokens |
+| Anything checked before | instant                                |
 
 Most of the wait is price lookups, about a second each, some made one after another. A wallet's swaps and each token's top pools are priced at the same time. Next up, fewer repeat lookups for tokens with no usable pool.
 
@@ -94,7 +97,7 @@ Most of the wait is price lookups, about a second each, some made one after anot
 
 ## Limits
 
-- **Swaps from 1 May 2026.** That's when CoinGecko's on-chain Solana history begins, even for older pools, so older swaps get a clear message. Check it yourself with Raydium's SOL/USDC pool.
+- **Swaps from 1 May 2026.** That's when CoinGecko's on-chain Solana history begins, even for older pools, so older swaps get a clear message. Checked with Raydium's SOL/USDC pool.
 
   ```sh
   export COINGECKO_API_KEY=$(grep '^COINGECKO_API_KEY=' .env | cut -d= -f2- | tr -d '"')
@@ -134,7 +137,7 @@ Most of the wait is price lookups, about a second each, some made one after anot
 
 ## Run it yourself
 
-You need Rust, a Solana RPC URL and a CoinGecko Pro API key (built and tested on the Analyst plan). Wallet checks need a Helius RPC; single swaps work with any.
+You need Rust, a Solana RPC URL and a CoinGecko Pro API key (built and tested on the Analyst plan). Wallet checks need a Helius RPC. Single swaps work with any.
 
 ```sh
 git clone https://github.com/Lightx0x/slipcheck && cd slipcheck
@@ -145,7 +148,7 @@ cargo run --release         # http://127.0.0.1:3000
 
 ## Built with
 
-Rust · axum · tokio · reqwest · [CoinGecko on-chain API](https://www.coingecko.com/en/api) · [Helius](https://www.helius.dev). About 1,500 lines, server-rendered, no JavaScript framework.
+Rust · axum · tokio · reqwest · [CoinGecko on-chain API](https://www.coingecko.com/en/api) · [Helius](https://www.helius.dev). Server-rendered, no JavaScript framework.
 
 ## Licence
 
